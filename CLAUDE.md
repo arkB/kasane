@@ -84,9 +84,12 @@ kasane/
 │   ├── test_chunker.py
 │   ├── test_search.py
 │   └── test_storage.py
-└── data/
-    └── memory.db               # SQLite データファイル（gitignore 対象）
 ```
+
+実 DB の current default は repo 内ではなく、repo 親ディレクトリの
+`../data/memory.db`。この checkout が `/home/karaki/dev/kasane` の場合は
+`/home/karaki/dev/data/memory.db` を使う。`KASANE_DB_PATH` が設定されている場合は
+常にそちらを優先する。
 
 ### データベーススキーマ
 
@@ -218,7 +221,10 @@ cursor.execute(
 - memories と memories_vec の ID 同期は `lastrowid` で行う（上記手順参照）
 - 二重保存防止: session_id の存在チェック → 存在すれば保存処理全体をスキップ
 - created_at にはセッション実施日時を明示的に指定する（DEFAULT 不使用）
-- data/memory.db は .gitignore に追加すること
+- DB path は `KASANE_DB_PATH` が最優先。未設定時の current default は repo 親
+  ディレクトリの `../data/memory.db`
+- 将来的に XDG data directory へ移行する可能性はあるが、現時点では default path
+  を変更しない
 
 ### search.py — ハイブリッド検索
 
@@ -373,6 +379,7 @@ Hook の timeout（30 秒）内にモデルダウンロード + ベクトル化�
 ## 注意事項
 
 - memory.db は個人データを含むため、絶対に git に commit しない
+- current default DB は repo 外の `../data/memory.db`
 - OpenAI Embeddings API 等の外部 API は使わない（コスト + プライバシー）
 - LLM による要約は行わない（重要な文脈が消えるリスクを避ける）
 - 何を残して何を捨てるかの判断は、保存時ではなく検索時に行う

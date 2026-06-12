@@ -64,7 +64,10 @@ def test_resolve_db_path_uses_default_when_env_unset(monkeypatch):
     monkeypatch.delenv("KASANE_DB_PATH", raising=False)
     monkeypatch.setattr(storage, "DB_PATH", DEFAULT_DB_PATH)
 
+    expected_current_default = Path(__file__).resolve().parents[2] / "data" / "memory.db"
+
     assert storage._resolve_db_path() == DEFAULT_DB_PATH
+    assert storage._resolve_db_path() == expected_current_default
 
 
 def test_resolve_db_path_uses_env_when_set(monkeypatch, tmp_path):

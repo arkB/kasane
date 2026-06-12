@@ -145,6 +145,23 @@ uv run kasane stats
 uv run kasane optimize
 ```
 
+### DB path
+
+kasane の DB path は以下の優先順位で決まる。
+
+1. `KASANE_DB_PATH` が設定されていれば、その値を使う
+2. 未設定時の current default は、repo 親ディレクトリの `../data/memory.db`
+
+この checkout が `/home/karaki/dev/kasane` にある場合、current default は
+`/home/karaki/dev/data/memory.db` になる。これは repo 内の
+`/home/karaki/dev/kasane/data/memory.db` ではない。
+
+systemd watcher を手動で反映・更新する場合も、同じ DB を使うように
+`KASANE_DB_PATH=/home/karaki/dev/data/memory.db` を明示する。
+この repository の systemd unit を user service に反映するには、手動で unit を
+install し、必要に応じて `systemctl --user daemon-reload` と service restart を行う。
+この作業は自動では行わない。
+
 ## アーキテクチャ
 
 - **埋め込み**: Ruri v3-310M（日本語特化、ローカル実行）
@@ -154,6 +171,7 @@ uv run kasane optimize
 
 ## 注意事項
 
-- `data/memory.db` は個人データを含むため git に commit しない
+- `memory.db` は個人データを含むため、場所に関係なく git に commit しない
+- current default DB は repo 外の `../data/memory.db`
 - 外部 API（OpenAI Embeddings 等）は使用しない
 - LLM による要約は行わない

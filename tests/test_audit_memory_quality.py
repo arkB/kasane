@@ -67,6 +67,15 @@ def create_db_with_rows(path, rows):
     conn.close()
 
 
+def test_default_db_path_matches_storage_current_default(monkeypatch):
+    monkeypatch.delenv("KASANE_DB_PATH", raising=False)
+
+    expected = SCRIPT_PATH.resolve().parents[2] / "data" / "memory.db"
+
+    assert audit_memory_quality.default_db_path() == expected
+    assert audit_memory_quality.resolve_db_path(None) == expected
+
+
 def test_audit_counts_markers_source_kind_and_classification(tmp_path):
     db_path = tmp_path / "memory.db"
     create_memory_db(db_path)
