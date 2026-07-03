@@ -79,7 +79,8 @@ kasane/
 │       ├── chunker.py          # transcript JSONL → Q&A チャンク分割
 │       ├── embedder.py         # Ruri v3 によるベクトル化
 │       ├── storage.py          # SQLite 読み書き（FTS5 + sqlite-vec）
-│       └── search.py           # ハイブリッド検索 + RRF 統合
+│       ├── search.py           # ハイブリッド検索 + RRF 統合
+│       └── search_server.py    # ウォームサーチサーバー（Unix ドメインソケット）
 ├── tests/
 │   ├── fixtures/              # テスト用サンプル transcript
 │   │   └── sample_transcript.jsonl
@@ -88,10 +89,8 @@ kasane/
 │   └── test_storage.py
 ```
 
-実 DB の current default は repo 内ではなく、repo 親ディレクトリの
-`../data/memory.db`。この checkout が `/home/karaki/dev/kasane` の場合は
-`/home/karaki/dev/data/memory.db` を使う。`KASANE_DB_PATH` が設定されている場合は
-常にそちらを優先する。
+DB は `KASANE_DB_PATH` を優先し、未設定時はリポジトリ内の `data/memory.db` を使う。
+付属の systemd watcher は `/home/karaki/dev/data/memory.db` を明示している。
 
 ### データベーススキーマ
 
@@ -223,8 +222,7 @@ cursor.execute(
 - memories と memories_vec の ID 同期は `lastrowid` で行う（上記手順参照）
 - 二重保存防止: session_id の存在チェック → 存在すれば保存処理全体をスキップ
 - created_at にはセッション実施日時を明示的に指定する（DEFAULT 不使用）
-- DB path は `KASANE_DB_PATH` が最優先。未設定時の current default は repo 親
-  ディレクトリの `../data/memory.db`
+- DB path は `KASANE_DB_PATH` が最優先。未設定時は repo 内の `data/memory.db`
 - 将来的に XDG data directory へ移行する可能性はあるが、現時点では default path
   を変更しない
 
@@ -272,12 +270,20 @@ def time_decay(days_old: float, half_life: float = 30.0) -> float:
 
 ```
 クエリ入力
-  → キーワード検索（FTS5）→ 結果リスト A
-  → ベクトル検索（sqlite-vec、query: prefix 付き）→ 結果リスト B
-  → RRF で A と B を統合
-  → 時間減衰を適用
-  → 上位 N 件を返却
+  → ウォームサーチサーバー（Unix ドメインソケット）への接続を試みる
+      成功: サーバー側で hybrid_search を実行し結果を JSON で返す（サブ秒）
+      失敗（watcher 未起動等）: インプロセス検索にフォールバック（~7.5 秒）
+  インプロセス検索:
+    → キーワード検索（FTS5）→ 結果リスト A
+    → ベクトル検索（sqlite-vec、query: prefix 付き）→ 結果リスト B
+    → RRF で A と B を統合
+    → 時間減衰を適用
+    → 上位 N 件を返却
 ```
+
+#### ウォームサーチ機構
+
+`watch-all`（または各 `watch-*` コマンド）は起動時に `search_server.start_search_server()` を呼び出し、Unix ドメインソケットでリクエストを受け付けるデーモンスレッドを起動する。ソケットパスは `KASANE_SEARCH_SOCKET` 環境変数で上書き可能。未設定時の default は `<DB ファイルのディレクトリ>/kasane-search.sock`。`search` コマンドはまずこのソケットへの接続を試み、成功すれば watcher プロセス上でモデルが温まった状態で検索が実行される。失敗した場合は透過的にインプロセス検索へフォールバックする。
 
 ## 記録の自動化
 
@@ -384,14 +390,15 @@ watch-all の settle window（120 秒）内にモデルダウンロード + ベ�
 
 ## パフォーマンス目標
 
-- 検索レスポンス: 100ms 以下（モデルロード済みの状態）
+- 検索レスポンス（ウォームパス）: 100ms 以下（watcher 常駐中、ソケット経由）
+- 検索レスポンス（コールドパス）: ~7.5 秒（モデルロード込み、watcher 未起動時）
 - 保存処理: セッション終了から 30 秒以内に完了（モデルは warmup で事前ダウンロード済み前提）
 - メモリ使用: Ruri v3 モデルロード込みで 2GB 以下
 
 ## 注意事項
 
 - memory.db は個人データを含むため、絶対に git に commit しない
-- current default DB は repo 外の `../data/memory.db`
+- 監査スクリプトの既定の DB は repo 外の `../data/memory.db`
 - OpenAI Embeddings API 等の外部 API は使わない（コスト + プライバシー）
 - LLM による要約は行わない（重要な文脈が消えるリスクを避ける）
 - 何を残して何を捨てるかの判断は、保存時ではなく検索時に行う

@@ -153,28 +153,49 @@ uv run kasane optimize
 kasane の DB path は以下の優先順位で決まる。
 
 1. `KASANE_DB_PATH` が設定されていれば、その値を使う
-2. 未設定時の current default は、repo 親ディレクトリの `../data/memory.db`
+2. 未設定時はリポジトリ内の `data/memory.db` を使う
 
-この checkout が `/home/karaki/dev/kasane` にある場合、current default は
-`/home/karaki/dev/data/memory.db` になる。これは repo 内の
-`/home/karaki/dev/kasane/data/memory.db` ではない。
-
-systemd watcher を手動で反映・更新する場合も、同じ DB を使うように
-`KASANE_DB_PATH=/home/karaki/dev/data/memory.db` を明示する。
+付属の systemd watcher は `KASANE_DB_PATH=/home/karaki/dev/data/memory.db` を指定している。
+CLI でも同じ DB を使う場合は、この環境変数を設定する。
 この repository の systemd unit を user service に反映するには、手動で unit を
 install し、必要に応じて `systemctl --user daemon-reload` と service restart を行う。
 この作業は自動では行わない。
 
+## ウォームサーチ（search コマンドの高速化）
+
+`search` コマンドは初回起動時に埋め込みモデル（~1.9GB）をロードするため約 7.5 秒かかる。
+`watch-all`（または `watch-claude` / `watch-codex` / `watch-opencode`）が常駐している場合は、
+モデルがすでにメモリ上に展開されており、検索を Unix ドメインソケット越しに委譲することでサブ秒で応答する。
+
+### ソケットパス
+
+| 設定方法 | パス |
+|----------|------|
+| デフォルト | `<DB ファイルと同じディレクトリ>/kasane-search.sock` |
+| 環境変数で上書き | `KASANE_SEARCH_SOCKET=/path/to/kasane-search.sock` |
+
+### 動作
+
+- `search` コマンドはまずソケットへの接続を試みる
+- watcher が起動していればウォームパス（ソケット経由）で即時応答する
+- watcher が起動していなければフォールバックとしてインプロセス検索を行う（従来どおり ~7.5 秒）
+- フォールバックは自動で行われるため、ユーザーの操作は不要
+
+### セキュリティ
+
+ソケットファイルのパーミッションは `0o600`（所有者のみ読み書き可能）に設定される。
+
 ## アーキテクチャ
 
 - **埋め込み**: Ruri v3-310M（日本語特化、ローカル実行）
-- **データベース**: SQLite（FTS5 + sqlite-vec）
+- **データベース**: SQLite（FTS5 + sqlite-vec、WAL モード）
 - **検索**: キーワード検索 + ベクトル検索のハイブリッド（RRF統合）
 - **時間減衰**: 30日半減期
+- **ウォームサーチ**: watcher daemon がソケットサーバーを常駐、search コマンドが委譲
 
 ## 注意事項
 
 - `memory.db` は個人データを含むため、場所に関係なく git に commit しない
-- current default DB は repo 外の `../data/memory.db`
+- 監査スクリプトの既定の DB は repo 外の `../data/memory.db`
 - 外部 API（OpenAI Embeddings 等）は使用しない
 - LLM による要約は行わない

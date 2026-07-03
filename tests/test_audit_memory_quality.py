@@ -67,7 +67,7 @@ def create_db_with_rows(path, rows):
     conn.close()
 
 
-def test_default_db_path_matches_storage_current_default(monkeypatch):
+def test_default_db_path_uses_repo_parent(monkeypatch):
     monkeypatch.delenv("KASANE_DB_PATH", raising=False)
 
     expected = SCRIPT_PATH.resolve().parents[2] / "data" / "memory.db"

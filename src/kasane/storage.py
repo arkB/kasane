@@ -51,6 +51,8 @@ def _get_connection() -> sqlite3.Connection:
     conn.enable_load_extension(True)
     sqlite_vec.load(conn)
     conn.enable_load_extension(False)
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA synchronous=NORMAL")
     return conn
 
 
@@ -58,6 +60,7 @@ def init_db() -> None:
     db_path = _resolve_db_path()
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = _get_connection()
+    conn.execute("PRAGMA journal_mode=WAL")
     cursor = conn.cursor()
     cursor.executescript("""
         CREATE TABLE IF NOT EXISTS memories (

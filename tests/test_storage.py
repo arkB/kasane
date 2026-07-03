@@ -64,7 +64,7 @@ def test_resolve_db_path_uses_default_when_env_unset(monkeypatch):
     monkeypatch.delenv("KASANE_DB_PATH", raising=False)
     monkeypatch.setattr(storage, "DB_PATH", DEFAULT_DB_PATH)
 
-    expected_current_default = Path(__file__).resolve().parents[2] / "data" / "memory.db"
+    expected_current_default = Path(__file__).resolve().parents[1] / "data" / "memory.db"
 
     assert storage._resolve_db_path() == DEFAULT_DB_PATH
     assert storage._resolve_db_path() == expected_current_default
@@ -192,3 +192,15 @@ def test_normalize_fts_query_quotes_terms():
     assert normalize_fts_query("watch-all watcher") == '"watch-all" OR "watcher"'
     assert normalize_fts_query('foo "bar"') == '"foo" OR """bar"""'
     assert normalize_fts_query("   ") == ""
+
+
+def test_journal_mode_is_wal_after_init_db(temp_db):
+    """init_db() 後に journal_mode が WAL になっていることを確認する。"""
+    import sqlite3
+
+    conn = sqlite3.connect(str(temp_db))
+    cursor = conn.cursor()
+    cursor.execute("PRAGMA journal_mode")
+    result = cursor.fetchone()[0]
+    conn.close()
+    assert result == "wal"

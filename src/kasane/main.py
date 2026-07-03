@@ -3,11 +3,13 @@ import logging
 import sys
 import time
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 from . import chunker
 from . import embedder
 from . import search
+from . import search_server
 from . import storage
 
 logging.basicConfig(
@@ -96,6 +98,16 @@ def cmd_search(args: argparse.Namespace) -> None:
     query = args.query
     top_k = args.top_k if hasattr(args, "top_k") else 5
     use_vector = not getattr(args, "no_vector", False)
+    warm_results = search_server.request_search(query, top_k=top_k, use_vector=use_vector)
+    if warm_results is not None:
+        results = [
+            storage.MemoryResult(
+                **{**row, "created_at": datetime.fromisoformat(row["created_at"])}
+            )
+            for row in warm_results
+        ]
+        print(search.format_results(query, results))
+        return
     storage.init_db()
     results = search.hybrid_search(query, top_k=top_k, use_vector=use_vector)
     print(search.format_results(query, results))
@@ -291,6 +303,11 @@ def cmd_watch_claude(args: argparse.Namespace) -> None:
             f"Claude Code projects directory not found: {projects_dir}"
         )
     storage.init_db()
+    try:
+        search_server.start_search_server()
+        embedder.get_model()
+    except Exception as e:
+        logger.warning(f"Search server warm start failed: {e}")
     state_key = _seed_claude_watch_state(projects_dir)
     logger.info(f"Watching Claude Code sessions under {projects_dir}")
     while True:
@@ -391,6 +408,11 @@ def cmd_watch_codex(args: argparse.Namespace) -> None:
     if not sessions_dir.exists():
         raise FileNotFoundError(f"Codex sessions directory not found: {sessions_dir}")
     storage.init_db()
+    try:
+        search_server.start_search_server()
+        embedder.get_model()
+    except Exception as e:
+        logger.warning(f"Search server warm start failed: {e}")
     state_key = _seed_watch_state(
         "watch-codex", sessions_dir, _get_latest_codex_mtime(sessions_dir), "Codex"
     )
@@ -414,6 +436,11 @@ def cmd_watch_opencode(args: argparse.Namespace) -> None:
     if not db_path.exists():
         raise FileNotFoundError(f"OpenCode database not found: {db_path}")
     storage.init_db()
+    try:
+        search_server.start_search_server()
+        embedder.get_model()
+    except Exception as e:
+        logger.warning(f"Search server warm start failed: {e}")
     latest = _get_latest_opencode_updated_ms(db_path)
     state_key = _seed_watch_state(
         "watch-opencode", db_path, None if latest is None else latest / 1000, "OpenCode"
@@ -437,6 +464,11 @@ def cmd_watch_all(args: argparse.Namespace) -> None:
             f"Claude Code projects directory not found: {claude_dir}"
         )
     storage.init_db()
+    try:
+        search_server.start_search_server()
+        embedder.get_model()
+    except Exception as e:
+        logger.warning(f"Search server warm start failed: {e}")
     claude_state_key = _seed_claude_watch_state(claude_dir)
     codex_state_key = _seed_watch_state(
         "watch-codex", sessions_dir, _get_latest_codex_mtime(sessions_dir), "Codex"

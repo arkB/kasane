@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from typing import TYPE_CHECKING, Literal
 import logging
 
@@ -11,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 MODEL_NAME = "cl-nagoya/ruri-v3-310m"
 _model: SentenceTransformer | None = None
+_encode_lock = threading.Lock()
 
 
 def _load_model(allow_download: bool) -> SentenceTransformer:
@@ -57,14 +59,16 @@ def encode(
     texts: str | list[str],
     prefix: Literal["query"] | Literal["passage"] = "passage",
 ) -> list[list[float]] | list[float]:
+    """テキストをベクトル化する。並行呼び出しを直列化するためロックを保持する。"""
     model = get_model()
-    if isinstance(texts, str):
-        prefixed_text = f"{prefix}: {texts}"
-        embedding = model.encode(prefixed_text, normalize_embeddings=True)
-        return embedding.tolist()
-    prefixed_texts = [f"{prefix}: {t}" for t in texts]
-    embeddings = model.encode(prefixed_texts, normalize_embeddings=True)
-    return embeddings.tolist()
+    with _encode_lock:
+        if isinstance(texts, str):
+            prefixed_text = f"{prefix}: {texts}"
+            embedding = model.encode(prefixed_text, normalize_embeddings=True)
+            return embedding.tolist()
+        prefixed_texts = [f"{prefix}: {t}" for t in texts]
+        embeddings = model.encode(prefixed_texts, normalize_embeddings=True)
+        return embeddings.tolist()
 
 
 def warmup() -> None:
