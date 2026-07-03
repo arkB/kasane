@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 import json
@@ -30,6 +30,7 @@ class MemoryResult:
     score: float
     created_at: datetime
     session_id: str
+    metadata: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -271,17 +272,24 @@ def get_memories_by_ids(ids: list[int]) -> dict[int, MemoryResult]:
     cursor = conn.cursor()
     placeholders = ",".join("?" * len(ids))
     cursor.execute(
-        f"SELECT id, session_id, chunk_text, created_at FROM memories WHERE id IN ({placeholders})",
+        f"SELECT id, session_id, chunk_text, created_at, metadata FROM memories WHERE id IN ({placeholders})",
         ids,
     )
     results = {}
     for row in cursor.fetchall():
+        metadata: dict = {}
+        if row[4]:
+            try:
+                metadata = json.loads(row[4])
+            except (json.JSONDecodeError, TypeError):
+                pass
         results[row[0]] = MemoryResult(
             id=row[0],
             session_id=row[1],
             chunk_text=row[2],
             created_at=datetime.fromisoformat(row[3]),
             score=0.0,
+            metadata=metadata,
         )
     conn.close()
     return results

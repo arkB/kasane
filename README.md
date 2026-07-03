@@ -69,28 +69,17 @@ uv run kasane search --query "Python 非同期処理" --top-k 10
 
 #### Claude Code
 
-- 保存は session 終了時の hook で行う
+- 既存の履歴は `import-claude` で一括取り込みする
+- 常用時の自動保存は統合 watcher `watch-all` で行う（hooks は不要）
 - 親 workspace の `CLAUDE.md` に「継続タスクでは開始時に `kasane` を参照する」ルールを書くのがおすすめ
 
-```json
-{
-  "hooks": {
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "TRANSCRIPT=$(jq -r '.transcript_path // empty'); if [ -n \"$TRANSCRIPT\" ]; then cd /path/to/kasane && uv run kasane save --transcript \"$TRANSCRIPT\"; fi",
-            "timeout": 30
-          }
-        ]
-      }
-    ]
-  }
-}
-```
+```bash
+# 既存の Claude Code セッションを一括取り込み
+uv run kasane import-claude
 
-Hook コマンドは Claude Code から stdin で渡される JSON の `transcript_path` を使う。`jq` が必要。
+# 常駐監視では Claude Code / Codex / OpenCode を 1 プロセスでまとめて監視する
+uv run kasane watch-all --interval 30
+```
 
 #### Codex
 
@@ -102,7 +91,7 @@ Hook コマンドは Claude Code から stdin で渡される JSON の `transcri
 # 既存の Codex セッションを一括取り込み
 uv run kasane import-codex
 
-# 常駐監視では Codex / OpenCode を 1 プロセスでまとめて監視する
+# 常駐監視では Claude Code / Codex / OpenCode を 1 プロセスでまとめて監視する
 uv run kasane watch-all --interval 30
 ```
 
@@ -116,17 +105,31 @@ uv run kasane watch-all --interval 30
 # 既存の OpenCode session を一括取り込み
 uv run kasane import-opencode
 
-# 常駐監視では Codex / OpenCode を 1 プロセスでまとめて監視する
+# 常駐監視では Claude Code / Codex / OpenCode を 1 プロセスでまとめて監視する
 uv run kasane watch-all --interval 30
 ```
 
 #### 常駐 watcher のおすすめ運用
 
-- 初回セットアップ時だけ `import-codex` / `import-opencode` を流して過去履歴を取り込む
+- 初回セットアップ時だけ `import-claude` / `import-codex` / `import-opencode` を流して過去履歴を取り込む
 - 以後は `watch-all` を常駐させて、新しい更新だけを軽く追う
 - `watch-all` は初回起動時に現在位置を seed するため、未取り込みの古い履歴まで自動で掘り返さない
 - 更新中の session は一定時間 settle するまで保留するため、進行中の長い会話を毎回再埋め込みしない
-- Codex と OpenCode は同一プロセスで監視するので、埋め込みモデルのメモリ常駐も 1 本で済む
+- Claude Code / Codex / OpenCode は同一プロセスで監視するので、埋め込みモデルのメモリ常駐も 1 本で済む
+
+#### systemd ユーザーユニットによる常駐
+
+`systemd/kasane-watch.service` を `~/.config/systemd/user/` に配置して有効化する。
+Claude Code / Codex / OpenCode の 3 エージェントをまとめて監視する。
+
+```bash
+# 旧ユニット（kasane-codex-watch.service）からの移行手順
+systemctl --user disable kasane-codex-watch.service
+systemctl --user stop kasane-codex-watch.service
+cp systemd/kasane-watch.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now kasane-watch.service
+```
 
 ### 補助コマンド
 

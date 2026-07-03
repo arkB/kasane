@@ -1,11 +1,14 @@
+import os
 import subprocess
 import sys
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
 
 from kasane import main
+from kasane.storage import SessionImportInfo
 
 
 def test_iter_codex_session_files_filters_by_mtime(tmp_path):
@@ -196,6 +199,144 @@ def test_main_save_failure_exits_zero(monkeypatch):
     assert exc_info.value.code == 0
 
 
+def test_iter_claude_session_files_includes_normal_files(tmp_path):
+    project_dir = tmp_path / "-home-user-myproject"
+    project_dir.mkdir()
+    f1 = project_dir / "session-a.jsonl"
+    f2 = project_dir / "session-b.jsonl"
+    f1.write_text("{}\n", encoding="utf-8")
+    f2.write_text("{}\n", encoding="utf-8")
+    os.utime(f1, (100.0, 100.0))
+    os.utime(f2, (200.0, 200.0))
+
+    files = main._iter_claude_session_files(tmp_path)
+    assert files == [f1, f2]
+
+
+def test_iter_claude_session_files_excludes_subagents(tmp_path):
+    project_dir = tmp_path / "-home-user-myproject"
+    session_uuid_dir = project_dir / "session-uuid-1"
+    subagents_dir = session_uuid_dir / "subagents"
+    subagents_dir.mkdir(parents=True)
+
+    normal = project_dir / "session-top.jsonl"
+    subagent = subagents_dir / "sub.jsonl"
+    normal.write_text("{}\n", encoding="utf-8")
+    subagent.write_text("{}\n", encoding="utf-8")
+    os.utime(normal, (100.0, 100.0))
+    os.utime(subagent, (200.0, 200.0))
+
+    files = main._iter_claude_session_files(tmp_path)
+    assert files == [normal]
+    assert subagent not in files
+
+
+def test_iter_claude_session_files_respects_min_mtime(tmp_path):
+    f_old = tmp_path / "old.jsonl"
+    f_new = tmp_path / "new.jsonl"
+    f_old.write_text("{}\n", encoding="utf-8")
+    f_new.write_text("{}\n", encoding="utf-8")
+    os.utime(f_old, (100.0, 100.0))
+    os.utime(f_new, (300.0, 300.0))
+
+    filtered = main._iter_claude_session_files(tmp_path, min_mtime=200.0)
+    assert filtered == [f_new]
+    assert f_old not in filtered
+
+
+def test_get_latest_claude_mtime(tmp_path):
+    f1 = tmp_path / "a.jsonl"
+    f2 = tmp_path / "b.jsonl"
+    f1.write_text("{}\n", encoding="utf-8")
+    f2.write_text("{}\n", encoding="utf-8")
+    os.utime(f1, (100.0, 100.0))
+    os.utime(f2, (500.0, 500.0))
+
+    assert main._get_latest_claude_mtime(tmp_path) == 500.0
+
+
+def test_get_latest_claude_mtime_empty(tmp_path):
+    assert main._get_latest_claude_mtime(tmp_path) is None
+
+
+def test_seed_claude_watch_state_seeds_when_no_state(tmp_path, monkeypatch):
+    f = tmp_path / "session.jsonl"
+    f.write_text("{}\n", encoding="utf-8")
+    os.utime(f, (999.0, 999.0))
+
+    monkeypatch.setattr(main.storage, "get_import_state", lambda _key: None)
+    saved = {}
+    monkeypatch.setattr(
+        main.storage,
+        "set_import_state",
+        lambda key, value: saved.update({key: value}),
+    )
+
+    state_key = main._seed_claude_watch_state(tmp_path)
+    expected_key = main._get_state_key("watch-claude", tmp_path)
+    assert state_key == expected_key
+    assert saved.get(expected_key) == "999.0"
+
+
+def test_seed_claude_watch_state_skips_when_state_exists(tmp_path, monkeypatch):
+    class FakeState:
+        state_value = "123"
+
+    monkeypatch.setattr(main.storage, "get_import_state", lambda _key: FakeState())
+    saved = {}
+    monkeypatch.setattr(
+        main.storage,
+        "set_import_state",
+        lambda key, value: saved.update({key: value}),
+    )
+
+    main._seed_claude_watch_state(tmp_path)
+    assert saved == {}
+
+
+def test_import_claude_sessions_skips_unsettled_file(tmp_path, monkeypatch):
+    f = tmp_path / "fresh.jsonl"
+    f.write_text(
+        '{"role": "human", "content": "q"}\n'
+        '{"role": "assistant", "content": "a"}\n',
+        encoding="utf-8",
+    )
+    # mtime = now → not settled
+    os.utime(f, (time.time(), time.time()))
+
+    monkeypatch.setattr(main.storage, "init_db", lambda: None)
+    monkeypatch.setattr(main.storage, "get_session_import_info", lambda _sid: None)
+
+    imported, skipped, max_mtime = main._import_claude_sessions(tmp_path)
+    assert imported == 0
+    assert skipped == 1
+    assert max_mtime is not None
+
+
+def test_import_claude_sessions_skips_current_session(tmp_path, monkeypatch):
+    f = tmp_path / "settled.jsonl"
+    f.write_text(
+        '{"role": "human", "content": "q"}\n'
+        '{"role": "assistant", "content": "a"}\n',
+        encoding="utf-8",
+    )
+    # mtime older than settle window
+    old_mtime = time.time() - 300
+    os.utime(f, (old_mtime, old_mtime))
+
+    monkeypatch.setattr(main.storage, "init_db", lambda: None)
+    monkeypatch.setattr(
+        main.storage,
+        "get_session_import_info",
+        lambda _sid: SessionImportInfo(chunk_count=1, transcript_mtime=old_mtime),
+    )
+
+    imported, skipped, max_mtime = main._import_claude_sessions(tmp_path)
+    assert imported == 0
+    assert skipped == 1
+    assert max_mtime == pytest.approx(old_mtime, rel=1e-3)
+
+
 def test_main_non_save_failure_exits_nonzero(monkeypatch):
     def fail_stats(_args):
         raise RuntimeError("stats failed")
@@ -226,6 +367,7 @@ def test_cmd_search_passes_no_vector_to_hybrid_search(monkeypatch, capsys):
                     )(),
                     "session_id": "session-1",
                     "chunk_text": "Q: test\nA: result",
+                    "metadata": {},
                 },
             )()
         ]
@@ -242,5 +384,5 @@ def test_cmd_search_passes_no_vector_to_hybrid_search(monkeypatch, capsys):
 
     assert calls == [("Tailscale 設定", 3, False)]
     output = capsys.readouterr().out
-    assert "[1/1] score=0.2500 | 2026-01-02 | session=session-1" in output
+    assert "[1/1] score=0.2500 | 2026-01-02 | source=? | session=session-1" in output
     assert "Q: test\nA: result" in output

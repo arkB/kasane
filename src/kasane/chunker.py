@@ -17,8 +17,7 @@ MAX_CHUNK_CHARS = 2000
 
 def parse_transcript(file_path: str | Path) -> tuple[list[MemoryChunk], datetime]:
     file_path = Path(file_path)
-    session_id = _generate_session_id(file_path.name)
-    created_at = _extract_created_at(file_path)
+    session_id, created_at = _extract_claude_session_info(file_path)
     transcript_mtime = os.path.getmtime(file_path)
     messages = _load_messages(file_path)
     pairs = _create_qa_pairs(messages)
@@ -28,6 +27,7 @@ def parse_transcript(file_path: str | Path) -> tuple[list[MemoryChunk], datetime
         created_at,
         str(file_path),
         transcript_mtime=transcript_mtime,
+        source="claude",
     )
     logger.info(f"Parsed {len(chunks)} chunks from {file_path}")
     return chunks, created_at
@@ -45,6 +45,7 @@ def parse_codex_transcript(file_path: str | Path) -> tuple[list[MemoryChunk], da
         created_at,
         str(file_path),
         transcript_mtime=transcript_mtime,
+        source="codex",
     )
     logger.info(f"Parsed {len(chunks)} Codex chunks from {file_path}")
     return chunks, created_at
@@ -65,6 +66,7 @@ def parse_opencode_session(
         created_at,
         transcript_path,
         transcript_mtime=session_updated,
+        source="opencode",
     )
     logger.info(f"Parsed {len(chunks)} OpenCode chunks from session {session_id}")
     return chunks, created_at
@@ -107,6 +109,27 @@ def _extract_codex_session_info(file_path: Path) -> tuple[str, datetime]:
                 return str(session_id), _parse_iso8601(timestamp)
             break
     return _generate_session_id(file_path.name), _extract_created_at(file_path)
+
+
+def _extract_claude_session_info(file_path: Path) -> tuple[str, datetime]:
+    session_id = _generate_session_id(file_path.name)
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            for line_num, line in enumerate(f, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError as e:
+                    logger.warning(f"Invalid JSON at line {line_num}: {e}")
+                    continue
+                ts = obj.get("timestamp")
+                if isinstance(ts, str):
+                    return session_id, _parse_iso8601(ts)
+    except OSError:
+        pass
+    return session_id, _extract_created_at(file_path)
 
 
 def _load_messages(file_path: Path) -> list[dict[str, str]]:
@@ -318,6 +341,7 @@ def _split_into_chunks(
     created_at: datetime,
     transcript_path: str,
     transcript_mtime: float | None = None,
+    source: str | None = None,
 ) -> list[MemoryChunk]:
     chunks = []
     chunk_index = 0
@@ -335,6 +359,7 @@ def _split_into_chunks(
                         "transcript_path": transcript_path,
                         "chunk_index": chunk_index,
                         "transcript_mtime": transcript_mtime,
+                        "source": source,
                     },
                 )
             )
@@ -347,6 +372,7 @@ def _split_into_chunks(
                 created_at,
                 transcript_path,
                 transcript_mtime=transcript_mtime,
+                source=source,
             )
             for idx, sub_chunk in enumerate(sub_chunks):
                 sub_chunk.metadata["chunk_index"] = chunk_index + idx
@@ -362,6 +388,7 @@ def _split_long_text(
     created_at: datetime,
     transcript_path: str,
     transcript_mtime: float | None = None,
+    source: str | None = None,
 ) -> list[MemoryChunk]:
     chunks = []
     human_parts = _split_by_boundaries(human_text, "human")
@@ -380,6 +407,7 @@ def _split_long_text(
                     "transcript_path": transcript_path,
                     "chunk_index": 0,
                     "transcript_mtime": transcript_mtime,
+                    "source": source,
                 },
             )
         )

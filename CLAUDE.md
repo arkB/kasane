@@ -9,7 +9,7 @@ kasane は Claude Code のセッション間で会話の記憶を永続化する
 
 1. **外部サービスに依存しない** — SQLite の 1 ファイルに全データを格納する。外部 DB・外部 API は使わない
 2. **バックグラウンドでトークンを消費しない** — 記憶の保存に LLM を使わない。要約・圧縮は行わない
-3. **セッション終了時に自動保存** — ユーザーの手動操作ゼロ。Hook で発火する
+3. **セッション終了後に自動保存** — ユーザーの手動操作ゼロ。常駐 watcher が自動で取り込む
 
 ## 技術スタック
 
@@ -25,13 +25,15 @@ kasane は Claude Code のセッション間で会話の記憶を永続化する
 
 ```
 セッション終了
-  → Hook 発火（settings.json の PostToolUse / Stop）
-  → Claude Code が transcript を JSONL ファイルとして出力
-  → kasane がファイルパスを受け取る
+  → エージェント（Claude Code / Codex / OpenCode）が transcript を書き出す
+  → watch-all が 30 秒ごとにポーリング
+  → ファイルの更新が止まってから 120 秒（settle window）待機
   → JSONL をパースし、Q&A ペア単位のチャンクに分割（ルールベース）
   → Ruri v3 でベクトル化（passage: prefix 付き）
   → SQLite に保存（テキスト + ベクトル + メタデータ）
 ```
+
+過去の transcript を一括取り込む場合は `import-claude` / `import-codex` / `import-opencode` を使う。
 
 ### データフロー（検索・取得）
 
@@ -277,25 +279,24 @@ def time_decay(days_old: float, half_life: float = 30.0) -> float:
   → 上位 N 件を返却
 ```
 
-## Claude Code 設定（settings.json）
+## 記録の自動化
 
-```json
-{
-  "hooks": {
-    "PostToolUse": [
-      {
-        "matcher": "Stop",
-        "command": "cd /path/to/kasane && uv run python -m kasane.main save --transcript \"$CLAUDE_TRANSCRIPT\"",
-        "timeout": 30
-      }
-    ]
-  }
-}
+Claude Code / Codex / OpenCode の 3 つのエージェントの記録は、すべて `watch-all` daemon が担う。
+
+- **Claude Code**: `~/.claude/projects/**/*.jsonl`（`subagents/` 配下は除外）
+- **Codex**: `~/.codex/sessions/**/*.jsonl`
+- **OpenCode**: `~/.local/share/opencode/opencode.db`
+
+常駐は systemd ユーザーユニット `kasane-watch.service` で行う。
+hooks は不要であり、設定しなくてよい。
+
+セットアップ後に過去の履歴を遡って取り込む場合は以下を使う:
+
+```bash
+uv run python -m kasane.main import-claude   # Claude Code の過去セッションを一括取り込み
+uv run python -m kasane.main import-codex    # Codex の過去セッションを一括取り込み
+uv run python -m kasane.main import-opencode # OpenCode の過去セッションを一括取り込み
 ```
-
-> **注意**: `$CLAUDE_TRANSCRIPT` は Claude Code が Hook に渡す環境変数の想定名。
-> 実際の変数名は Claude Code のドキュメントで確認し、正しい名前に置き換えること。
-> Hook API の仕様が変わった場合はここを更新する。
 
 ## CLI インターフェース
 
@@ -305,7 +306,7 @@ CLI は標準ライブラリの argparse で実装する（click 等の追加依
 # モデルの事前ダウンロード（初回セットアップ時に必ず実行）
 uv run python -m kasane.main warmup
 
-# 記憶の保存（通常は Hook から自動実行）
+# 記憶の保存（通常は watch-all daemon が自動実行）
 uv run python -m kasane.main save --transcript /path/to/transcript.jsonl
 
 # 記憶の検索（カスタムスラッシュコマンド or 手動実行）
@@ -313,6 +314,16 @@ uv run python -m kasane.main search --query "Tailscale の設定方法"
 
 # top_k を変更する場合（デフォルト: 5）
 uv run python -m kasane.main search --query "Tailscale の設定方法" --top-k 10
+
+# 過去セッションの一括取り込み
+uv run python -m kasane.main import-claude    # Claude Code
+uv run python -m kasane.main import-codex     # Codex
+uv run python -m kasane.main import-opencode  # OpenCode
+
+# 常駐監視（通常は systemd unit で起動）
+uv run python -m kasane.main watch-claude     # Claude Code のみ
+uv run python -m kasane.main watch-codex      # Codex のみ
+uv run python -m kasane.main watch-all        # 3 エージェントまとめて
 
 # 統計情報の表示
 uv run python -m kasane.main stats
@@ -328,18 +339,19 @@ search コマンドは以下の形式で標準出力に結果を出力する。
 LLM が読みやすいプレーンテキスト形式とする。
 
 ```
-[1/5] score=0.0312 | 2025-03-15 | session=a1b2c3d4
+[1/5] score=0.0312 | 2025-03-15 | source=claude | session=a1b2c3d4
 Q: Tailscale の設定で困っている。サブネットルータの設定方法は？
 A: tailscale up --advertise-routes=192.168.1.0/24 でサブネットを広告できます...
 ---
-[2/5] score=0.0287 | 2025-03-10 | session=e5f6g7h8
+[2/5] score=0.0287 | 2025-03-10 | source=codex | session=e5f6g7h8
 Q: VPN の選定について相談したい
 A: Tailscale は WireGuard ベースで設定が簡単です...
 ---
 （以下同様）
 ```
 
-- 各結果はヘッダー行（順位、スコア、日時、セッション ID）とチャンクテキストで構成
+- 各結果はヘッダー行（順位、スコア、日時、ソース、セッション ID）とチャンクテキストで構成
+- `source` は `claude` / `codex` / `opencode` のいずれか。旧レコードで未設定の場合は `?` と表示する
 - 結果間は `---` で区切る
 - 結果が 0 件の場合は `No memories found for: <query>` と出力する
 - デフォルトの top_k は 5
@@ -348,7 +360,7 @@ A: Tailscale は WireGuard ベースで設定が簡単です...
 
 初回セットアップ時に `warmup` を実行して Ruri v3 モデルを事前ダウンロードする。
 モデルは約 1.2GB あり、ダウンロードに数分かかる。
-Hook の timeout（30 秒）内にモデルダウンロード + ベクトル化を完了するのは不可能なため、
+watch-all の settle window（120 秒）内にモデルダウンロード + ベクトル化を完了するのは不可能なため、
 **初回の `uv sync` の直後に `warmup` を実行すること**をセットアップ手順に含める。
 
 ## CLAUDE.md との棲み分け

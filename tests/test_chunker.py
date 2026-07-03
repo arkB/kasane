@@ -1,9 +1,11 @@
+import sqlite3
 from pathlib import Path
 
 from kasane import chunker
 from kasane.chunker import (
     MemoryChunk,
     _create_qa_pairs,
+    _extract_claude_session_info,
     _extract_codex_session_info,
     _generate_session_id,
     _is_codex_meta_message,
@@ -233,9 +235,84 @@ def test_parse_codex_transcript_filters_environment_context_meta_message():
     assert "Continue working toward the active thread goal" not in chunk_text
 
 
-def test_parse_opencode_session_integration(tmp_path):
-    import sqlite3
+def test_extract_claude_session_info_with_timestamp(tmp_path):
+    jsonl_file = tmp_path / "abc123.jsonl"
+    jsonl_file.write_text(
+        '{"type":"mode","mode":"default"}\n'
+        '{"type":"user","message":{"role":"user","content":"hello"},"timestamp":"2025-11-15T08:30:00.000Z"}\n',
+        encoding="utf-8",
+    )
+    session_id, created_at = _extract_claude_session_info(jsonl_file)
+    assert session_id == _generate_session_id("abc123.jsonl")
+    assert created_at.isoformat().startswith("2025-11-15T08:30:00")
 
+
+def test_extract_claude_session_info_without_timestamp(tmp_path):
+    jsonl_file = tmp_path / "no_ts.jsonl"
+    jsonl_file.write_text(
+        '{"type":"mode","mode":"default"}\n'
+        '{"type":"user","message":{"role":"user","content":"hello"}}\n',
+        encoding="utf-8",
+    )
+    import os
+    os.utime(jsonl_file, (1700000000.0, 1700000000.0))
+    session_id, created_at = _extract_claude_session_info(jsonl_file)
+    assert session_id == _generate_session_id("no_ts.jsonl")
+    from datetime import datetime
+    expected = datetime.fromtimestamp(1700000000.0)
+    assert created_at == expected
+
+
+def test_parse_transcript_chunks_have_claude_source(tmp_path):
+    jsonl_file = tmp_path / "session.jsonl"
+    jsonl_file.write_text(
+        '{"role": "human", "content": "What is kasane?"}\n'
+        '{"role": "assistant", "content": "A memory system."}\n',
+        encoding="utf-8",
+    )
+    chunks, _ = chunker.parse_transcript(jsonl_file)
+    assert len(chunks) == 1
+    assert chunks[0].metadata["source"] == "claude"
+
+
+def test_parse_codex_transcript_chunks_have_codex_source(tmp_path):
+    jsonl_file = tmp_path / "codex.jsonl"
+    jsonl_file.write_text(
+        '{"type":"session_meta","payload":{"id":"s1","timestamp":"2026-01-01T00:00:00.000Z"}}\n'
+        '{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"q"}]}}\n'
+        '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a"}]}}\n',
+        encoding="utf-8",
+    )
+    chunks, _ = chunker.parse_codex_transcript(jsonl_file)
+    assert len(chunks) == 1
+    assert chunks[0].metadata["source"] == "codex"
+
+
+def test_parse_opencode_session_chunks_have_opencode_source(tmp_path):
+    db_path = tmp_path / "opencode.db"
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.executescript(
+        """
+        CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        """
+    )
+    cur.execute("INSERT INTO session VALUES (?, ?, ?, ?, ?)", ("s1", "/tmp", 1000000000000, 1000000001000, None))
+    cur.execute("INSERT INTO message VALUES (?, ?, ?, ?, ?)", ("m1", "s1", 1000000000000, 1000000000000, '{"role":"user"}'))
+    cur.execute("INSERT INTO message VALUES (?, ?, ?, ?, ?)", ("m2", "s1", 1000000000001, 1000000000001, '{"role":"assistant"}'))
+    cur.execute("INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)", ("p1", "m1", "s1", 1000000000000, 1000000000000, '{"type":"text","text":"q"}'))
+    cur.execute("INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)", ("p2", "m2", "s1", 1000000000001, 1000000000001, '{"type":"text","text":"a"}'))
+    conn.commit()
+    conn.close()
+
+    chunks, _ = chunker.parse_opencode_session(db_path, "s1")
+    assert len(chunks) == 1
+    assert chunks[0].metadata["source"] == "opencode"
+
+
+def test_parse_opencode_session_integration(tmp_path):
     db_path = tmp_path / "opencode.db"
     conn = sqlite3.connect(db_path)
     cur = conn.cursor()

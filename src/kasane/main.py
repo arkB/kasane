@@ -14,6 +14,7 @@ logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
 logger = logging.getLogger(__name__)
+DEFAULT_CLAUDE_PROJECTS_DIR = Path.home() / ".claude" / "projects"
 DEFAULT_CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
 DEFAULT_OPENCODE_DB_PATH = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
 WATCH_LOOKBACK_SECONDS = 300
@@ -192,6 +193,111 @@ def _seed_watch_state(
     return state_key
 
 
+def _iter_claude_session_files(
+    projects_dir: Path, min_mtime: float | None = None
+) -> list[Path]:
+    files = []
+    for path in projects_dir.rglob("*.jsonl"):
+        if not path.is_file():
+            continue
+        if "subagents" in path.parts:
+            continue
+        if min_mtime is not None and path.stat().st_mtime < min_mtime:
+            continue
+        files.append(path)
+    return sorted(files, key=lambda path: (path.stat().st_mtime, str(path)))
+
+
+def _get_latest_claude_mtime(projects_dir: Path) -> float | None:
+    files = _iter_claude_session_files(projects_dir)
+    if not files:
+        return None
+    return max(path.stat().st_mtime for path in files)
+
+
+def _seed_claude_watch_state(projects_dir: Path) -> str:
+    state_key = _get_state_key("watch-claude", projects_dir)
+    if storage.get_import_state(state_key) is None:
+        latest_mtime = _get_latest_claude_mtime(projects_dir)
+        if latest_mtime is not None:
+            storage.set_import_state(state_key, str(latest_mtime))
+            logger.info(
+                "Seeded Claude Code watcher at current session boundary. "
+                "Run import-claude separately to backfill older history."
+            )
+    return state_key
+
+
+def _import_claude_sessions(
+    projects_dir: Path,
+    limit: int | None = None,
+    min_mtime: float | None = None,
+) -> tuple[int, int, float | None]:
+    storage.init_db()
+    files = _iter_claude_session_files(projects_dir, min_mtime=min_mtime)
+    if limit is not None:
+        files = files[-limit:]
+    imported = 0
+    skipped = 0
+    max_mtime = None
+    now = time.time()
+    for file_path in files:
+        file_mtime = file_path.stat().st_mtime
+        if max_mtime is None or file_mtime > max_mtime:
+            max_mtime = file_mtime
+        if not _is_settled(file_mtime, now=now):
+            skipped += 1
+            continue
+        session_id, _ = chunker._extract_claude_session_info(file_path)
+        if _is_session_current(session_id, file_mtime):
+            skipped += 1
+            continue
+        chunks, _ = chunker.parse_transcript(file_path)
+        if _save_chunks(chunks):
+            imported += 1
+        else:
+            skipped += 1
+    return imported, skipped, max_mtime
+
+
+def _run_claude_watch_cycle(
+    projects_dir: Path, limit: int | None, state_key: str
+) -> tuple[int, int]:
+    min_mtime = _load_watch_watermark(state_key)
+    imported, skipped, max_mtime = _import_claude_sessions(
+        projects_dir, limit=limit, min_mtime=min_mtime
+    )
+    if max_mtime is not None:
+        storage.set_import_state(state_key, str(max_mtime))
+    logger.info(f"Claude import cycle complete. imported={imported} skipped={skipped}")
+    return imported, skipped
+
+
+def cmd_import_claude(args: argparse.Namespace) -> None:
+    projects_dir = Path(args.dir).expanduser()
+    if not projects_dir.exists():
+        raise FileNotFoundError(
+            f"Claude Code projects directory not found: {projects_dir}"
+        )
+    imported, skipped, _ = _import_claude_sessions(projects_dir, limit=args.limit)
+    print(f"Imported Claude Code sessions: {imported}")
+    print(f"Skipped Claude Code sessions: {skipped}")
+
+
+def cmd_watch_claude(args: argparse.Namespace) -> None:
+    projects_dir = Path(args.dir).expanduser()
+    if not projects_dir.exists():
+        raise FileNotFoundError(
+            f"Claude Code projects directory not found: {projects_dir}"
+        )
+    storage.init_db()
+    state_key = _seed_claude_watch_state(projects_dir)
+    logger.info(f"Watching Claude Code sessions under {projects_dir}")
+    while True:
+        _run_claude_watch_cycle(projects_dir, limit=args.limit, state_key=state_key)
+        time.sleep(args.interval)
+
+
 def _import_codex_sessions(
     sessions_dir: Path,
     limit: int | None = None,
@@ -321,11 +427,17 @@ def cmd_watch_opencode(args: argparse.Namespace) -> None:
 def cmd_watch_all(args: argparse.Namespace) -> None:
     sessions_dir = Path(args.codex_dir).expanduser()
     db_path = Path(args.opencode_db).expanduser()
+    claude_dir = Path(args.claude_dir).expanduser()
     if not sessions_dir.exists():
         raise FileNotFoundError(f"Codex sessions directory not found: {sessions_dir}")
     if not db_path.exists():
         raise FileNotFoundError(f"OpenCode database not found: {db_path}")
+    if not claude_dir.exists():
+        raise FileNotFoundError(
+            f"Claude Code projects directory not found: {claude_dir}"
+        )
     storage.init_db()
+    claude_state_key = _seed_claude_watch_state(claude_dir)
     codex_state_key = _seed_watch_state(
         "watch-codex", sessions_dir, _get_latest_codex_mtime(sessions_dir), "Codex"
     )
@@ -334,9 +446,14 @@ def cmd_watch_all(args: argparse.Namespace) -> None:
         "watch-opencode", db_path, None if latest is None else latest / 1000, "OpenCode"
     )
     logger.info(
-        f"Watching Codex sessions under {sessions_dir} and OpenCode database at {db_path}"
+        f"Watching Claude Code sessions under {claude_dir}, "
+        f"Codex sessions under {sessions_dir}, "
+        f"and OpenCode database at {db_path}"
     )
     while True:
+        _run_claude_watch_cycle(
+            claude_dir, limit=args.claude_limit, state_key=claude_state_key
+        )
         _run_watch_cycle(
             sessions_dir, args.codex_limit, codex_state_key, _import_codex_sessions, "Codex"
         )
@@ -376,6 +493,42 @@ def main() -> None:
     stats_parser.set_defaults(func=cmd_stats)
     optimize_parser = subparsers.add_parser("optimize", help="Optimize the database")
     optimize_parser.set_defaults(func=cmd_optimize)
+    import_claude_parser = subparsers.add_parser(
+        "import-claude", help="Import completed Claude Code sessions into memory"
+    )
+    import_claude_parser.add_argument(
+        "--dir",
+        default=str(DEFAULT_CLAUDE_PROJECTS_DIR),
+        help=f"Claude Code projects directory (default: {DEFAULT_CLAUDE_PROJECTS_DIR})",
+    )
+    import_claude_parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Only inspect the most recent N session files",
+    )
+    import_claude_parser.set_defaults(func=cmd_import_claude)
+    watch_claude_parser = subparsers.add_parser(
+        "watch-claude", help="Continuously import new Claude Code sessions"
+    )
+    watch_claude_parser.add_argument(
+        "--dir",
+        default=str(DEFAULT_CLAUDE_PROJECTS_DIR),
+        help=f"Claude Code projects directory (default: {DEFAULT_CLAUDE_PROJECTS_DIR})",
+    )
+    watch_claude_parser.add_argument(
+        "--interval",
+        type=int,
+        default=30,
+        help="Polling interval in seconds (default: 30)",
+    )
+    watch_claude_parser.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Only inspect the most recent N session files per polling cycle",
+    )
+    watch_claude_parser.set_defaults(func=cmd_watch_claude)
     import_codex_parser = subparsers.add_parser(
         "import-codex", help="Import completed Codex sessions into memory"
     )
@@ -449,7 +602,13 @@ def main() -> None:
     )
     watch_opencode_parser.set_defaults(func=cmd_watch_opencode)
     watch_all_parser = subparsers.add_parser(
-        "watch-all", help="Continuously import new Codex and OpenCode sessions"
+        "watch-all",
+        help="Continuously import new Claude Code, Codex and OpenCode sessions",
+    )
+    watch_all_parser.add_argument(
+        "--claude-dir",
+        default=str(DEFAULT_CLAUDE_PROJECTS_DIR),
+        help=f"Claude Code projects directory (default: {DEFAULT_CLAUDE_PROJECTS_DIR})",
     )
     watch_all_parser.add_argument(
         "--codex-dir",
@@ -466,6 +625,12 @@ def main() -> None:
         type=int,
         default=30,
         help="Polling interval in seconds (default: 30)",
+    )
+    watch_all_parser.add_argument(
+        "--claude-limit",
+        type=int,
+        default=100,
+        help="Only inspect the most recent N Claude Code session files per polling cycle",
     )
     watch_all_parser.add_argument(
         "--codex-limit",

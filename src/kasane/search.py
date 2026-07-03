@@ -66,10 +66,11 @@ def format_results(query: str, results: list[MemoryResult]) -> str:
         return f"No memories found for: {query}"
     lines = []
     for index, result in enumerate(results, 1):
+        source = (getattr(result, "metadata", None) or {}).get("source") or "?"
         lines.extend(
             [
                 f"[{index}/{len(results)}] score={result.score:.4f} | "
-                f"{result.created_at.strftime('%Y-%m-%d')} | session={result.session_id}",
+                f"{result.created_at.strftime('%Y-%m-%d')} | source={source} | session={result.session_id}",
                 result.chunk_text,
             ]
         )
