@@ -11,7 +11,7 @@ import sqlite_vec
 
 logger = logging.getLogger(__name__)
 
-DB_PATH = Path(__file__).parent.parent.parent.parent / "data" / "memory.db"
+DB_PATH = Path(__file__).parent.parent.parent / "data" / "memory.db"
 DB_PATH_ENV_VAR = "KASANE_DB_PATH"
 
 
@@ -293,7 +293,7 @@ def vec_search(embedding: list[float], limit: int = 50) -> list[tuple[int, float
     cursor = conn.cursor()
     embedding_bytes = _embedding_to_bytes(embedding)
     cursor.execute(
-        "SELECT id, distance FROM memories_vec WHERE embedding MATCH ? ORDER BY distance LIMIT ?",
+        "SELECT id, distance FROM memories_vec WHERE embedding MATCH ? AND k = ? ORDER BY distance",
         (embedding_bytes, limit),
     )
     results = [(row[0], row[1]) for row in cursor.fetchall()]
