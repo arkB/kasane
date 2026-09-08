@@ -2,6 +2,7 @@ import argparse
 import logging
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from . import chunker
@@ -96,26 +97,12 @@ def cmd_search(args: argparse.Namespace) -> None:
     use_vector = not getattr(args, "no_vector", False)
     storage.init_db()
     results = search.hybrid_search(query, top_k=top_k, use_vector=use_vector)
-    if not results:
-        print(f"No memories found for: {query}")
-        return
-    for i, result in enumerate(results, 1):
-        created_at_str = result.created_at.strftime("%Y-%m-%d")
-        print(
-            f"[{i}/{len(results)}] score={result.score:.4f} | {created_at_str} | session={result.session_id}"
-        )
-        print(result.chunk_text)
-        if i < len(results):
-            print("---")
+    print(search.format_results(query, results))
 
 
 def cmd_stats(args: argparse.Namespace) -> None:
     storage.init_db()
-    stats = storage.get_stats()
-    print(f"Total memories: {stats['total_memories']}")
-    print(f"Total sessions: {stats['total_sessions']}")
-    db_size_mb = stats["db_size_bytes"] / (1024 * 1024)
-    print(f"Database size: {db_size_mb:.2f} MB")
+    print(storage.format_stats(storage.get_stats()))
 
 
 def cmd_optimize(args: argparse.Namespace) -> None:
@@ -168,7 +155,7 @@ def _load_watch_watermark(state_key: str) -> float | None:
     state = storage.get_import_state(state_key)
     if state is None:
         return None
-    return max(0.0, float(state.state_value) - WATCH_LOOKBACK_SECONDS)
+    return max(0.0, float(state) - WATCH_LOOKBACK_SECONDS)
 
 
 def _get_latest_codex_mtime(sessions_dir: Path) -> float | None:
@@ -191,28 +178,16 @@ def _is_settled(timestamp_seconds: float, now: float | None = None) -> bool:
     return timestamp_seconds <= now - WATCH_SETTLE_SECONDS
 
 
-def _seed_codex_watch_state(sessions_dir: Path) -> str:
-    state_key = _get_state_key("watch-codex", sessions_dir)
+def _seed_watch_state(
+    prefix: str, source_path: Path, latest: float | int | None, source_name: str
+) -> str:
+    state_key = _get_state_key(prefix, source_path)
     if storage.get_import_state(state_key) is None:
-        latest_mtime = _get_latest_codex_mtime(sessions_dir)
-        if latest_mtime is not None:
-            storage.set_import_state(state_key, str(latest_mtime))
+        if latest is not None:
+            storage.set_import_state(state_key, str(latest))
             logger.info(
-                "Seeded Codex watcher at current session boundary. "
-                "Run import-codex separately to backfill older history."
-            )
-    return state_key
-
-
-def _seed_opencode_watch_state(db_path: Path) -> str:
-    state_key = _get_state_key("watch-opencode", db_path)
-    if storage.get_import_state(state_key) is None:
-        latest_updated_ms = _get_latest_opencode_updated_ms(db_path)
-        if latest_updated_ms is not None:
-            storage.set_import_state(state_key, str(latest_updated_ms / 1000))
-            logger.info(
-                "Seeded OpenCode watcher at current session boundary. "
-                "Run import-opencode separately to backfill older history."
+                f"Seeded {source_name} watcher at current session boundary. "
+                f"Run import-{source_name.lower()} separately to backfill older history."
             )
     return state_key
 
@@ -279,29 +254,20 @@ def _import_opencode_sessions(
     return imported, skipped, max_updated_ms
 
 
-def _run_codex_watch_cycle(sessions_dir: Path, limit: int | None, state_key: str) -> tuple[int, int]:
-    min_mtime = _load_watch_watermark(state_key)
-    imported, skipped, max_mtime = _import_codex_sessions(
-        sessions_dir, limit=limit, min_mtime=min_mtime
-    )
-    if max_mtime is not None:
-        storage.set_import_state(state_key, str(max_mtime))
-    logger.info(f"Codex import cycle complete. imported={imported} skipped={skipped}")
-    return imported, skipped
-
-
-def _run_opencode_watch_cycle(db_path: Path, limit: int | None, state_key: str) -> tuple[int, int]:
-    min_updated_ms = _load_watch_watermark(state_key)
-    imported, skipped, max_updated_ms = _import_opencode_sessions(
-        db_path,
-        limit=limit,
-        min_updated_ms=None if min_updated_ms is None else int(min_updated_ms * 1000),
-    )
-    if max_updated_ms is not None:
-        storage.set_import_state(state_key, str(max_updated_ms / 1000))
-    logger.info(
-        f"OpenCode import cycle complete. imported={imported} skipped={skipped}"
-    )
+def _run_watch_cycle(
+    source_path: Path,
+    limit: int | None,
+    state_key: str,
+    importer: Callable,
+    source_name: str,
+    timestamp_scale: int = 1,
+) -> tuple[int, int]:
+    watermark = _load_watch_watermark(state_key)
+    minimum = None if watermark is None else watermark * timestamp_scale
+    imported, skipped, latest = importer(source_path, limit, minimum)
+    if latest is not None:
+        storage.set_import_state(state_key, str(latest / timestamp_scale))
+    logger.info(f"{source_name} import cycle complete. imported={imported} skipped={skipped}")
     return imported, skipped
 
 
@@ -319,10 +285,12 @@ def cmd_watch_codex(args: argparse.Namespace) -> None:
     if not sessions_dir.exists():
         raise FileNotFoundError(f"Codex sessions directory not found: {sessions_dir}")
     storage.init_db()
-    state_key = _seed_codex_watch_state(sessions_dir)
+    state_key = _seed_watch_state(
+        "watch-codex", sessions_dir, _get_latest_codex_mtime(sessions_dir), "Codex"
+    )
     logger.info(f"Watching Codex sessions under {sessions_dir}")
     while True:
-        _run_codex_watch_cycle(sessions_dir, limit=args.limit, state_key=state_key)
+        _run_watch_cycle(sessions_dir, args.limit, state_key, _import_codex_sessions, "Codex")
         time.sleep(args.interval)
 
 
@@ -340,10 +308,13 @@ def cmd_watch_opencode(args: argparse.Namespace) -> None:
     if not db_path.exists():
         raise FileNotFoundError(f"OpenCode database not found: {db_path}")
     storage.init_db()
-    state_key = _seed_opencode_watch_state(db_path)
+    latest = _get_latest_opencode_updated_ms(db_path)
+    state_key = _seed_watch_state(
+        "watch-opencode", db_path, None if latest is None else latest / 1000, "OpenCode"
+    )
     logger.info(f"Watching OpenCode database at {db_path}")
     while True:
-        _run_opencode_watch_cycle(db_path, limit=args.limit, state_key=state_key)
+        _run_watch_cycle(db_path, args.limit, state_key, _import_opencode_sessions, "OpenCode", 1000)
         time.sleep(args.interval)
 
 
@@ -355,17 +326,23 @@ def cmd_watch_all(args: argparse.Namespace) -> None:
     if not db_path.exists():
         raise FileNotFoundError(f"OpenCode database not found: {db_path}")
     storage.init_db()
-    codex_state_key = _seed_codex_watch_state(sessions_dir)
-    opencode_state_key = _seed_opencode_watch_state(db_path)
+    codex_state_key = _seed_watch_state(
+        "watch-codex", sessions_dir, _get_latest_codex_mtime(sessions_dir), "Codex"
+    )
+    latest = _get_latest_opencode_updated_ms(db_path)
+    opencode_state_key = _seed_watch_state(
+        "watch-opencode", db_path, None if latest is None else latest / 1000, "OpenCode"
+    )
     logger.info(
         f"Watching Codex sessions under {sessions_dir} and OpenCode database at {db_path}"
     )
     while True:
-        _run_codex_watch_cycle(
-            sessions_dir, limit=args.codex_limit, state_key=codex_state_key
+        _run_watch_cycle(
+            sessions_dir, args.codex_limit, codex_state_key, _import_codex_sessions, "Codex"
         )
-        _run_opencode_watch_cycle(
-            db_path, limit=args.opencode_limit, state_key=opencode_state_key
+        _run_watch_cycle(
+            db_path, args.opencode_limit, opencode_state_key,
+            _import_opencode_sessions, "OpenCode", 1000
         )
         time.sleep(args.interval)
 

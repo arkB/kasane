@@ -404,8 +404,4 @@ def _split_by_boundaries(text: str, context: str = "") -> list[str]:
                 current = para
     if current:
         parts.append(current.strip())
-    if not parts:
-        parts = [
-            text[i : i + MAX_CHUNK_CHARS] for i in range(0, len(text), MAX_CHUNK_CHARS)
-        ]
     return parts

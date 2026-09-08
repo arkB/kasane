@@ -70,33 +70,12 @@ def _error_response(message_id: Any, code: int, text: str) -> dict[str, Any]:
 
 def _format_search_results(query: str, top_k: int) -> str:
     storage.init_db()
-    results = search.hybrid_search(query, top_k=top_k)
-    if not results:
-        return f"No memories found for: {query}"
-
-    lines: list[str] = []
-    for index, result in enumerate(results, start=1):
-        created_at_str = result.created_at.strftime("%Y-%m-%d")
-        lines.append(
-            f"[{index}/{len(results)}] score={result.score:.4f} | {created_at_str} | session={result.session_id}"
-        )
-        lines.append(result.chunk_text)
-        if index < len(results):
-            lines.append("---")
-    return "\n".join(lines)
+    return search.format_results(query, search.hybrid_search(query, top_k=top_k))
 
 
 def _format_stats() -> str:
     storage.init_db()
-    stats = storage.get_stats()
-    db_size_mb = stats["db_size_bytes"] / (1024 * 1024)
-    return "\n".join(
-        [
-            f"Total memories: {stats['total_memories']}",
-            f"Total sessions: {stats['total_sessions']}",
-            f"Database size: {db_size_mb:.2f} MB",
-        ]
-    )
+    return storage.format_stats(storage.get_stats())
 
 
 def _handle_initialize(message_id: Any, params: dict[str, Any]) -> dict[str, Any]:

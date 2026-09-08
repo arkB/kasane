@@ -59,3 +59,20 @@ def hybrid_search(
         scored_results.append(memory)
     scored_results.sort(key=lambda x: x.score, reverse=True)
     return scored_results[:top_k]
+
+
+def format_results(query: str, results: list[MemoryResult]) -> str:
+    if not results:
+        return f"No memories found for: {query}"
+    lines = []
+    for index, result in enumerate(results, 1):
+        lines.extend(
+            [
+                f"[{index}/{len(results)}] score={result.score:.4f} | "
+                f"{result.created_at.strftime('%Y-%m-%d')} | session={result.session_id}",
+                result.chunk_text,
+            ]
+        )
+        if index < len(results):
+            lines.append("---")
+    return "\n".join(lines)

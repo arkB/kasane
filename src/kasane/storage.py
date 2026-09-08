@@ -38,12 +38,6 @@ class SessionImportInfo:
     transcript_mtime: float | None
 
 
-@dataclass
-class ImportState:
-    state_key: str
-    state_value: str
-
-
 def _resolve_db_path() -> Path:
     override = os.environ.get(DB_PATH_ENV_VAR)
     if override:
@@ -92,31 +86,15 @@ def init_db() -> None:
             embedding FLOAT[768]
         );
     """)
-    cursor.execute(
-        "SELECT name FROM sqlite_master WHERE type='trigger' AND name='memories_ai'"
-    )
-    if not cursor.fetchone():
-        cursor.execute("""
-            CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
+    cursor.executescript("""
+            CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
                 INSERT INTO memories_fts(rowid, chunk_text) VALUES (new.id, new.chunk_text);
             END;
-        """)
-    cursor.execute(
-        "SELECT name FROM sqlite_master WHERE type='trigger' AND name='memories_ad'"
-    )
-    if not cursor.fetchone():
-        cursor.execute("""
-            CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN
+            CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
                 INSERT INTO memories_fts(memories_fts, rowid, chunk_text)
                 VALUES('delete', old.id, old.chunk_text);
             END;
-        """)
-    cursor.execute(
-        "SELECT name FROM sqlite_master WHERE type='trigger' AND name='memories_au'"
-    )
-    if not cursor.fetchone():
-        cursor.execute("""
-            CREATE TRIGGER memories_au AFTER UPDATE ON memories BEGIN
+            CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
                 INSERT INTO memories_fts(memories_fts, rowid, chunk_text)
                 VALUES('delete', old.id, old.chunk_text);
                 INSERT INTO memories_fts(rowid, chunk_text) VALUES (new.id, new.chunk_text);
@@ -125,15 +103,6 @@ def init_db() -> None:
     conn.commit()
     conn.close()
     logger.info(f"Database initialized at {db_path}")
-
-
-def session_exists(session_id: str) -> bool:
-    conn = _get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT 1 FROM memories WHERE session_id = ? LIMIT 1", (session_id,))
-    exists = cursor.fetchone() is not None
-    conn.close()
-    return exists
 
 
 def get_session_import_info(session_id: str) -> SessionImportInfo | None:
@@ -184,18 +153,18 @@ def delete_session(session_id: str) -> None:
         conn.close()
 
 
-def get_import_state(state_key: str) -> ImportState | None:
+def get_import_state(state_key: str) -> str | None:
     conn = _get_connection()
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT state_key, state_value FROM import_state WHERE state_key = ?",
+        "SELECT state_value FROM import_state WHERE state_key = ?",
         (state_key,),
     )
     row = cursor.fetchone()
     conn.close()
     if row is None:
         return None
-    return ImportState(state_key=row[0], state_value=row[1])
+    return row[0]
 
 
 def set_import_state(state_key: str, state_value: str) -> None:
@@ -254,12 +223,6 @@ def _embedding_to_bytes(embedding: list[float]) -> bytes:
     import struct
 
     return struct.pack(f"<{len(embedding)}f", *embedding)
-
-
-def _bytes_to_embedding(data: bytes) -> list[float]:
-    import struct
-
-    return list(struct.unpack(f"<{len(data) // 4}f", data))
 
 
 def _escape_fts_term(term: str) -> str:
@@ -339,6 +302,16 @@ def get_stats() -> dict:
         "total_sessions": total_sessions,
         "db_size_bytes": db_size,
     }
+
+
+def format_stats(stats: dict) -> str:
+    return "\n".join(
+        [
+            f"Total memories: {stats['total_memories']}",
+            f"Total sessions: {stats['total_sessions']}",
+            f"Database size: {stats['db_size_bytes'] / (1024 * 1024):.2f} MB",
+        ]
+    )
 
 
 def optimize_db() -> None:

@@ -63,11 +63,25 @@ def test_iter_opencode_sessions_filters_by_update_time(tmp_path):
 
 
 def test_load_watch_watermark_uses_lookback(monkeypatch):
-    class DummyState:
-        state_value = "600"
-
-    monkeypatch.setattr(main.storage, "get_import_state", lambda _key: DummyState())
+    monkeypatch.setattr(main.storage, "get_import_state", lambda _key: "600")
     assert main._load_watch_watermark("watch-codex:test") == 300.0
+
+
+def test_run_watch_cycle_scales_millisecond_timestamps(monkeypatch, tmp_path):
+    saved = []
+    monkeypatch.setattr(main.storage, "get_import_state", lambda _key: "600")
+    monkeypatch.setattr(
+        main.storage, "set_import_state", lambda key, value: saved.append((key, value))
+    )
+
+    def importer(path, limit, minimum):
+        assert (path, limit, minimum) == (tmp_path, 10, 300_000.0)
+        return 1, 2, 700_000
+
+    assert main._run_watch_cycle(
+        tmp_path, 10, "watch:test", importer, "Test", 1000
+    ) == (1, 2)
+    assert saved == [("watch:test", "700.0")]
 
 
 def test_get_state_key_resolves_path(tmp_path):

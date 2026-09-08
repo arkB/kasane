@@ -15,7 +15,6 @@ from kasane.storage import (
     init_db,
     insert_chunks,
     normalize_fts_query,
-    session_exists,
     set_import_state,
 )
 
@@ -122,20 +121,6 @@ def test_insert_chunks_and_sync_ids(temp_db):
     conn.close()
 
 
-def test_session_exists(temp_db):
-    assert not session_exists("nonexistent")
-    chunks = [
-        MemoryChunk(
-            session_id="exist123",
-            chunk_text="Q: Q?\nA: A.",
-            created_at=datetime(2025, 1, 1),
-            metadata={"transcript_path": "/tmp/t.jsonl", "chunk_index": 0},
-        )
-    ]
-    insert_chunks(chunks, [[0.1] * 768])
-    assert session_exists("exist123")
-
-
 def test_created_at_is_explicit(temp_db):
     explicit_time = datetime(2025, 3, 15, 10, 30, 45)
     chunks = [
@@ -188,21 +173,16 @@ def test_delete_session(temp_db):
     ]
     insert_chunks(chunks, [[0.1] * 768])
     delete_session("delete123")
-    assert not session_exists("delete123")
+    assert get_session_import_info("delete123") is None
 
 
 def test_import_state_round_trip(temp_db):
     assert get_import_state("watch-codex:test") is None
     set_import_state("watch-codex:test", "123.4")
-    state = get_import_state("watch-codex:test")
-    assert state is not None
-    assert state.state_key == "watch-codex:test"
-    assert state.state_value == "123.4"
+    assert get_import_state("watch-codex:test") == "123.4"
 
     set_import_state("watch-codex:test", "456.7")
-    updated_state = get_import_state("watch-codex:test")
-    assert updated_state is not None
-    assert updated_state.state_value == "456.7"
+    assert get_import_state("watch-codex:test") == "456.7"
 
 
 def test_normalize_fts_query_quotes_terms():
