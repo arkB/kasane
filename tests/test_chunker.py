@@ -1,4 +1,5 @@
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 from kasane import chunker
@@ -392,4 +393,5 @@ def test_parse_opencode_session_integration(tmp_path):
     assert "A: watcher 方式で使えます。" in chunks[0].chunk_text
     assert chunks[0].metadata["transcript_path"].startswith("opencode-db:")
     assert chunks[0].metadata["transcript_mtime"] == 1774541463.395
-    assert created_at.isoformat().startswith("2026-03-27")
+    # created_at is local time, so compare without assuming the runner timezone.
+    assert created_at == datetime.fromtimestamp(1774540537313 / 1000)
