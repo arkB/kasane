@@ -114,6 +114,110 @@ def parse_codex_transcript(file_path: str | Path) -> tuple[list[MemoryChunk], da
     return chunks, created_at
 
 
+def _extract_agy_session_id(file_path: Path) -> str:
+    if (
+        file_path.parent.name == "logs"
+        and file_path.parent.parent.name == ".system_generated"
+        and file_path.parent.parent.parent.name
+    ):
+        return file_path.parent.parent.parent.name
+    return _generate_session_id(file_path.name)
+
+
+def _extract_agy_user_text(content: str) -> str:
+    match = re.search(r"<USER_REQUEST>\s*(.*)\s*</USER_REQUEST>", content, flags=re.S)
+    if match:
+        return match.group(1).strip()
+    cleaned = re.sub(
+        r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</\1>",
+        "",
+        content,
+        flags=re.S,
+    )
+    return cleaned.strip()
+
+
+def _extract_agy_message(obj: dict[str, Any]) -> dict[str, str] | None:
+    obj_type = obj.get("type")
+    source = obj.get("source")
+    content = obj.get("content")
+    if not isinstance(content, str):
+        return None
+    if obj_type == "USER_INPUT" and source == "USER_EXPLICIT":
+        text = _extract_agy_user_text(content)
+        if text:
+            return {"role": "user", "content": text}
+    elif obj_type == "PLANNER_RESPONSE" and source == "MODEL":
+        text = content.strip()
+        if text:
+            return {"role": "assistant", "content": text}
+    return None
+
+
+def _extract_agy_session_info(file_path: Path) -> tuple[str, datetime]:
+    session_id = _extract_agy_session_id(file_path)
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            for line_num, line in enumerate(f, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError as e:
+                    logger.warning(f"Invalid JSON at line {line_num}: {e}")
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                ts = obj.get("created_at")
+                if isinstance(ts, str):
+                    return session_id, _parse_iso8601(ts)
+    except OSError:
+        pass
+    return session_id, _extract_created_at(file_path)
+
+
+def parse_agy_transcript(file_path: str | Path) -> tuple[list[MemoryChunk], datetime]:
+    file_path = Path(file_path)
+    session_id = _extract_agy_session_id(file_path)
+    transcript_mtime = os.path.getmtime(file_path)
+    created_at: datetime | None = None
+    messages: list[dict[str, str]] = []
+    with open(file_path, "r", encoding="utf-8") as f:
+        for line_num, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as e:
+                logger.warning(f"Invalid JSON at line {line_num}: {e}")
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if created_at is None:
+                ts = obj.get("created_at")
+                if isinstance(ts, str):
+                    created_at = _parse_iso8601(ts)
+            message = _extract_agy_message(obj)
+            if message is not None:
+                messages.append(message)
+    if created_at is None:
+        created_at = _extract_created_at(file_path)
+    pairs = _create_qa_pairs(messages)
+    chunks = _split_into_chunks(
+        pairs,
+        session_id,
+        created_at,
+        str(file_path),
+        transcript_mtime=transcript_mtime,
+        source="agy",
+    )
+    _annotate(chunks, "")
+    logger.info(f"Parsed {len(chunks)} agy chunks from {file_path}")
+    return chunks, created_at
+
+
 def parse_opencode_session(
     db_path: str | Path, session_id: str
 ) -> tuple[list[MemoryChunk], datetime]:

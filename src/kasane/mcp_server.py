@@ -19,7 +19,7 @@ SEARCH_TOOL = {
                 "type": "string",
                 "description": "Search query in Japanese or English.",
             },
-            "source": {"type": "string", "enum": ["claude", "codex", "opencode"]},
+            "source": {"type": "string", "enum": ["claude", "codex", "opencode", "agy"]},
             "project": {"type": "string"},
             "since": {"type": "string", "description": "ISO date or e.g. 90d"},
             "use_vector": {
@@ -134,6 +134,7 @@ def _handle_tools_call(message_id: Any, params: dict[str, Any]) -> dict[str, Any
             "claude",
             "codex",
             "opencode",
+            "agy",
         ):
             return _error_response(message_id, -32602, "Invalid source")
         text = _format_search_results(query.strip(), top_k, use_vector, **filters)

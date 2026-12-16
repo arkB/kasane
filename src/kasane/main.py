@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_CLAUDE_PROJECTS_DIR = Path.home() / ".claude" / "projects"
 DEFAULT_CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
 DEFAULT_OPENCODE_DB_PATH = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+DEFAULT_AGY_BRAIN_DIR = Path.home() / ".gemini" / "antigravity-cli" / "brain"
 WATCH_LOOKBACK_SECONDS = 300
 WATCH_SETTLE_SECONDS = 120
 
@@ -540,12 +541,89 @@ def cmd_watch_opencode(args: argparse.Namespace) -> None:
         time.sleep(args.interval)
 
 
+def _iter_agy_session_files(
+    brain_dir: Path, min_mtime: float | None = None
+) -> list[Path]:
+    files: list[tuple[float, str, Path]] = []
+    try:
+        entries = list(brain_dir.iterdir())
+    except OSError:
+        return []
+    for conv_dir in entries:
+        if not conv_dir.is_dir():
+            continue
+        logs_dir = conv_dir / ".system_generated" / "logs"
+        candidate = logs_dir / "transcript_full.jsonl"
+        if not candidate.is_file():
+            candidate = logs_dir / "transcript.jsonl"
+        try:
+            if not candidate.is_file():
+                continue
+            mtime = candidate.stat().st_mtime
+        except OSError:
+            continue
+        if min_mtime is not None and mtime < min_mtime:
+            continue
+        files.append((mtime, str(candidate), candidate))
+    files.sort()
+    return [path for _, _, path in files]
+
+
+def _get_latest_agy_mtime(brain_dir: Path) -> float | None:
+    files = _iter_agy_session_files(brain_dir)
+    if not files:
+        return None
+    return max(path.stat().st_mtime for path in files)
+
+
+def _import_agy_sessions(
+    brain_dir: Path,
+    limit: int | None = None,
+    min_mtime: float | None = None,
+) -> tuple[int, int, float | None]:
+    return _import_files(
+        brain_dir,
+        limit,
+        min_mtime,
+        _iter_agy_session_files,
+        chunker._extract_agy_session_info,
+        chunker.parse_agy_transcript,
+    )
+
+
+def cmd_import_agy(args: argparse.Namespace) -> None:
+    brain_dir = Path(args.dir).expanduser()
+    if not brain_dir.exists():
+        raise FileNotFoundError(f"agy brain directory not found: {brain_dir}")
+    imported, skipped, _ = _import_agy_sessions(brain_dir, limit=args.limit)
+    print(f"Imported agy sessions: {imported}")
+    print(f"Skipped agy sessions: {skipped}")
+
+
+@storage.watcher_database()
+def cmd_watch_agy(args: argparse.Namespace) -> None:
+    brain_dir = Path(args.dir).expanduser()
+    if not brain_dir.exists():
+        raise FileNotFoundError(f"agy brain directory not found: {brain_dir}")
+    _start_warm_search()
+    state_key = _seed_watch_state(
+        "watch-agy", brain_dir, _get_latest_agy_mtime(brain_dir), "agy"
+    )
+    logger.info(f"Watching agy sessions under {brain_dir}")
+    while True:
+        _run_watch_cycle(
+            brain_dir, args.limit, state_key, _import_agy_sessions, "agy"
+        )
+        time.sleep(args.interval)
+
+
 @storage.watcher_database()
 def cmd_watch_all(args: argparse.Namespace) -> None:
     sessions_dir = Path(args.codex_dir).expanduser()
     db_path = Path(args.opencode_db).expanduser()
     claude_dir = Path(args.claude_dir).expanduser()
-    if not any(path.exists() for path in (sessions_dir, db_path, claude_dir)):
+    agy_dir = Path(args.agy_dir).expanduser()
+    if not any(path.exists() for path in (sessions_dir, db_path, claude_dir, agy_dir)):
         raise FileNotFoundError("No watch sources are available")
     _start_warm_search()
     sources = [
@@ -572,6 +650,14 @@ def cmd_watch_all(args: argparse.Namespace) -> None:
             _import_opencode_sessions,
             _get_latest_opencode_updated_ms,
             1000,
+        ),
+        (
+            "agy",
+            agy_dir,
+            args.agy_limit,
+            _import_agy_sessions,
+            _get_latest_agy_mtime,
+            1,
         ),
     ]
     keys = {}
@@ -625,7 +711,9 @@ def main() -> None:
         default=False,
         help="Skip embedding model and vector search",
     )
-    search_parser.add_argument("--source", choices=["codex", "claude", "opencode"])
+    search_parser.add_argument(
+        "--source", choices=["codex", "claude", "opencode", "agy"]
+    )
     search_parser.add_argument(
         "--project", help="Project name or full working directory"
     )
@@ -743,9 +831,45 @@ def main() -> None:
         help="Import up to N settled sessions per polling cycle, oldest first",
     )
     watch_opencode_parser.set_defaults(func=cmd_watch_opencode)
+    import_agy_parser = subparsers.add_parser(
+        "import-agy", help="Import completed agy sessions into memory"
+    )
+    import_agy_parser.add_argument(
+        "--dir",
+        default=str(DEFAULT_AGY_BRAIN_DIR),
+        help=f"agy brain directory (default: {DEFAULT_AGY_BRAIN_DIR})",
+    )
+    import_agy_parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Only inspect the most recent N session files",
+    )
+    import_agy_parser.set_defaults(func=cmd_import_agy)
+    watch_agy_parser = subparsers.add_parser(
+        "watch-agy", help="Continuously import new agy sessions"
+    )
+    watch_agy_parser.add_argument(
+        "--dir",
+        default=str(DEFAULT_AGY_BRAIN_DIR),
+        help=f"agy brain directory (default: {DEFAULT_AGY_BRAIN_DIR})",
+    )
+    watch_agy_parser.add_argument(
+        "--interval",
+        type=int,
+        default=30,
+        help="Polling interval in seconds (default: 30)",
+    )
+    watch_agy_parser.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Import up to N settled sessions per polling cycle, oldest first",
+    )
+    watch_agy_parser.set_defaults(func=cmd_watch_agy)
     watch_all_parser = subparsers.add_parser(
         "watch-all",
-        help="Continuously import new Claude Code, Codex and OpenCode sessions",
+        help="Continuously import new Claude Code, Codex, OpenCode and agy sessions",
     )
     watch_all_parser.add_argument(
         "--claude-dir",
@@ -761,6 +885,11 @@ def main() -> None:
         "--opencode-db",
         default=str(DEFAULT_OPENCODE_DB_PATH),
         help=f"OpenCode database path (default: {DEFAULT_OPENCODE_DB_PATH})",
+    )
+    watch_all_parser.add_argument(
+        "--agy-dir",
+        default=str(DEFAULT_AGY_BRAIN_DIR),
+        help=f"agy brain directory (default: {DEFAULT_AGY_BRAIN_DIR})",
     )
     watch_all_parser.add_argument(
         "--interval",
@@ -782,6 +911,12 @@ def main() -> None:
     )
     watch_all_parser.add_argument(
         "--opencode-limit",
+        type=int,
+        default=100,
+        help="Import up to N settled sessions per polling cycle, oldest first",
+    )
+    watch_all_parser.add_argument(
+        "--agy-limit",
         type=int,
         default=100,
         help="Import up to N settled sessions per polling cycle, oldest first",

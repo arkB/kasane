@@ -204,6 +204,7 @@ def _read_history(source: str, path: str, session_id: str):
     parser = {
         "codex": chunker.parse_codex_transcript,
         "claude": chunker.parse_transcript,
+        "agy": chunker.parse_agy_transcript,
     }[source]
     file = Path(path)
     before = file.stat().st_mtime_ns
@@ -229,7 +230,7 @@ def rebuild(source=None, *, apply=False) -> dict:
     for sid, kind, path in sessions:
         if source and source != kind:
             continue
-        if kind not in ("claude", "codex", "opencode") or not path:
+        if kind not in ("claude", "codex", "opencode", "agy") or not path:
             counts["preserved"] += 1
             continue
         try:
@@ -333,7 +334,9 @@ def register(subparsers):
     restore_parser.add_argument("path", type=Path)
     restore_parser.add_argument("--yes", required=True, action="store_true")
     rebuild_parser = add("rebuild", "Preview re-parsing stored transcripts")
-    rebuild_parser.add_argument("--source", choices=["claude", "codex", "opencode"])
+    rebuild_parser.add_argument(
+        "--source", choices=["claude", "codex", "opencode", "agy"]
+    )
     rebuild_parser.add_argument(
         "--apply", action="store_true", help="Back up, then commit by session"
     )

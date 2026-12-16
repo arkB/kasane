@@ -425,3 +425,38 @@ def test_parse_transcripts_read_jsonl_in_single_pass(tmp_path, monkeypatch):
     assert x_chunks[0].metadata["project"] == "app"
     assert opens.count(claude) == 1
     assert opens.count(codex) == 1
+
+
+def test_parse_agy_transcript_extracts_user_request_and_model_response(tmp_path):
+    logs_dir = tmp_path / "conv-uuid-1234" / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    transcript = logs_dir / "transcript_full.jsonl"
+    transcript.write_text(
+        '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-16T14:31:37Z","content":"<USER_REQUEST>\\nレビューして。\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nThe current local time is: 2026-12-16T23:31:37+09:00.\\n</ADDITIONAL_METADATA>"}\n'
+        '{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-16T14:31:38Z","thinking":"internal thought","tool_calls":[{"name":"run_command"}]}\n'
+        '{"step_index":2,"source":"MODEL","type":"GENERIC","created_at":"2026-12-16T14:31:39Z","content":"tool output should be ignored"}\n'
+        '{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-16T14:32:00Z","content":"レビュー結果です。","thinking":"hidden"}\n',
+        encoding="utf-8",
+    )
+    chunks, created_at = chunker.parse_agy_transcript(transcript)
+    assert len(chunks) == 1
+    assert chunks[0].session_id == "conv-uuid-1234"
+    assert chunks[0].metadata["source"] == "agy"
+    assert chunks[0].chunk_text == "Q: レビューして。\nA: レビュー結果です。"
+    assert created_at == datetime(2026, 12, 16, 14, 31, 37, tzinfo=timezone.utc)
+    assert "ADDITIONAL_METADATA" not in chunks[0].chunk_text
+    assert "tool output" not in chunks[0].chunk_text
+    assert "hidden" not in chunks[0].chunk_text
+
+
+def test_extract_agy_user_text_preserves_literal_closing_tag():
+    raw = (
+        "<USER_REQUEST>\n"
+        "説明用に </USER_REQUEST> タグを含む質問です。\n"
+        "</USER_REQUEST>\n"
+        "<ADDITIONAL_METADATA>\nmeta\n</ADDITIONAL_METADATA>"
+    )
+    assert (
+        chunker._extract_agy_user_text(raw)
+        == "説明用に </USER_REQUEST> タグを含む質問です。"
+    )

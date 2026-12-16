@@ -386,3 +386,23 @@ def test_cmd_search_passes_no_vector_to_hybrid_search(monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "[1/1] score=0.2500 | 2026-01-02 | source=? | session=session-1" in output
     assert "Q: test\nA: result" in output
+
+
+def test_iter_agy_session_files_prefers_full_transcript(tmp_path):
+    conv1_logs = tmp_path / "conv-1" / ".system_generated" / "logs"
+    conv2_logs = tmp_path / "conv-2" / ".system_generated" / "logs"
+    conv1_logs.mkdir(parents=True)
+    conv2_logs.mkdir(parents=True)
+
+    c1_short = conv1_logs / "transcript.jsonl"
+    c1_full = conv1_logs / "transcript_full.jsonl"
+    c2_short = conv2_logs / "transcript.jsonl"
+    c1_short.write_text("{}\n", encoding="utf-8")
+    c1_full.write_text("{}\n", encoding="utf-8")
+    c2_short.write_text("{}\n", encoding="utf-8")
+    os.utime(c1_short, (100.0, 100.0))
+    os.utime(c1_full, (150.0, 150.0))
+    os.utime(c2_short, (200.0, 200.0))
+
+    assert main._iter_agy_session_files(tmp_path) == [c1_full, c2_short]
+    assert main._iter_agy_session_files(tmp_path, min_mtime=175.0) == [c2_short]

@@ -326,3 +326,30 @@ def test_mcp_accepts_null_optional_filters_and_blank_lines(db):
     assert [r["id"] for r in responses] == [1, 2]
     assert "設定方法" in responses[0]["result"]["content"][0]["text"]
     assert "Total memories: 1" in responses[1]["result"]["content"][0]["text"]
+
+
+def test_mcp_accepts_agy_source_filter(db):
+    insert("a1", "agy 記憶テスト", source="agy")
+    insert("c1", "codex 記憶テスト", source="codex")
+    req = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "search_memories",
+            "arguments": {"query": "記憶テスト", "source": "agy"},
+        },
+    }
+    result = subprocess.run(
+        [sys.executable, "-m", "kasane.mcp_server"],
+        input=json.dumps(req) + "\n",
+        text=True,
+        capture_output=True,
+        timeout=5,
+        check=True,
+        env=dict(os.environ, KASANE_DB_PATH=str(db)),
+    )
+    response = json.loads(result.stdout.strip())
+    text = response["result"]["content"][0]["text"]
+    assert "agy 記憶テスト" in text
+    assert "codex 記憶テスト" not in text
