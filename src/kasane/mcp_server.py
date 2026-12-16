@@ -47,13 +47,16 @@ STATS_TOOL = {
 
 
 def _read_message() -> dict[str, Any] | None:
-    line = sys.stdin.buffer.readline()
-    if not line:
-        return None
-    message = json.loads(line)
-    if not isinstance(message, dict):
-        raise TypeError("Expected a JSON-RPC object")
-    return message
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if not line.strip():
+            continue
+        message = json.loads(line)
+        if not isinstance(message, dict):
+            raise TypeError("Expected a JSON-RPC object")
+        return message
 
 
 def _write_message(message: dict[str, Any]) -> None:
@@ -101,7 +104,11 @@ def _handle_initialize(message_id: Any, params: dict[str, Any]) -> dict[str, Any
 
 def _handle_tools_call(message_id: Any, params: dict[str, Any]) -> dict[str, Any]:
     name = params.get("name")
-    arguments = params.get("arguments", {})
+    arguments = params.get("arguments")
+    if arguments is None:
+        arguments = {}
+    elif not isinstance(arguments, dict):
+        return _error_response(message_id, -32602, "arguments must be an object")
     if name == "search_memories":
         query = arguments.get("query")
         if not isinstance(query, str) or not query.strip():
@@ -117,7 +124,9 @@ def _handle_tools_call(message_id: Any, params: dict[str, Any]) -> dict[str, Any
         if not isinstance(use_vector, bool):
             return _error_response(message_id, -32602, "use_vector must be boolean")
         filters = {
-            k: arguments[k] for k in ("source", "project", "since") if k in arguments
+            k: arguments[k]
+            for k in ("source", "project", "since")
+            if arguments.get(k) is not None
         }
         if any(not isinstance(v, str) for v in filters.values()):
             return _error_response(message_id, -32602, "Expected string filters")

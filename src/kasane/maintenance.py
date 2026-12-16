@@ -5,6 +5,7 @@ import logging
 from itertools import groupby
 import os
 import sqlite3
+import tempfile
 from collections import Counter
 from contextlib import closing
 from datetime import datetime
@@ -13,6 +14,19 @@ from pathlib import Path
 from . import storage, chunker, embedder
 
 logger = logging.getLogger(__name__)
+BUSY_TIMEOUT_MS = 5000
+
+
+def _connect_ro(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+    return conn
+
+
+def _connect_rw(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(path)
+    conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+    return conn
 
 
 def backup(destination: Path | None = None) -> Path:
@@ -24,8 +38,8 @@ def backup(destination: Path | None = None) -> Path:
     os.close(os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     try:
         with (
-            closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src,
-            closing(sqlite3.connect(destination)) as out,
+            closing(_connect_ro(source)) as src,
+            closing(_connect_rw(destination)) as out,
         ):
             src.backup(out)
             out.execute("PRAGMA journal_mode=DELETE")
@@ -56,24 +70,41 @@ def doctor(path: Path | None = None) -> dict:
         raise FileNotFoundError(path)
     import sqlite_vec
 
-    with closing(
-        sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
-    ) as conn:
+    with closing(_connect_ro(path)) as conn:
         conn.enable_load_extension(True)
         sqlite_vec.load(conn)
         conn.enable_load_extension(False)
         conn.execute("BEGIN")
         if conn.execute("PRAGMA quick_check").fetchone() != ("ok",):
             raise RuntimeError("SQLite integrity check failed")
-        # FTS integrity-check is a special INSERT. Do not modify the live DB.
-        with closing(sqlite3.connect(":memory:")) as snapshot:
-            conn.backup(snapshot)
-            snapshot.execute(
-                "INSERT INTO memories_fts(memories_fts, rank) VALUES ('integrity-check',1)"
+        # FTS integrity-check is a special INSERT. Copy to a private temp file
+        # rather than :memory: so large DBs do not exhaust RAM or touch live DB.
+        temp_parent = path.resolve().parent
+        try:
+            tmpdir_cm = tempfile.TemporaryDirectory(
+                prefix="kasane-doctor-", dir=temp_parent
             )
-        ids = {r[0] for r in conn.execute("SELECT id FROM memories")}
-        vectors = {r[0] for r in conn.execute("SELECT id FROM memories_vec")}
-        if ids != vectors:
+        except OSError:
+            tmpdir_cm = tempfile.TemporaryDirectory(prefix="kasane-doctor-")
+        with tmpdir_cm as tmpdir:
+            snapshot_path = Path(tmpdir) / "snapshot.db"
+            with closing(_connect_rw(snapshot_path)) as snapshot:
+                conn.backup(snapshot)
+                snapshot.execute(
+                    "INSERT INTO memories_fts(memories_fts, rank) VALUES ('integrity-check',1)"
+                )
+        memory_count = conn.execute("SELECT count(*) FROM memories").fetchone()[0]
+        vector_count = conn.execute("SELECT count(*) FROM memories_vec").fetchone()[0]
+        mismatch = conn.execute(
+            """
+            SELECT EXISTS(
+                SELECT id FROM memories EXCEPT SELECT id FROM memories_vec
+            ) OR EXISTS(
+                SELECT id FROM memories_vec EXCEPT SELECT id FROM memories
+            )
+            """
+        ).fetchone()[0]
+        if mismatch:
             raise RuntimeError("Vector index mismatch")
         rebuilt, total, oversized = conn.execute(
             """
@@ -87,8 +118,8 @@ def doctor(path: Path | None = None) -> dict:
         ).fetchone()
         return {
             "database": str(path),
-            "memories": len(ids),
-            "vectors": len(vectors),
+            "memories": memory_count,
+            "vectors": vector_count,
             "sessions": total,
             "parser_v2_sessions": rebuilt,
             "oversized": oversized,
@@ -152,18 +183,14 @@ def restore(path: Path) -> None:
     if path.resolve() == target:
         raise ValueError("Backup and target must differ")
     doctor(path)
-    with closing(
-        sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
-    ) as src:
-        if src.execute("PRAGMA quick_check").fetchone() != ("ok",):
-            raise ValueError("Invalid backup")
+    with closing(_connect_ro(path)) as src:
         src.execute("SELECT session_id, chunk_text, metadata FROM memories LIMIT 1")
         if target.exists():
             print("Previous DB:", backup())
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.touch(mode=0o600, exist_ok=False)
-        with closing(sqlite3.connect(target)) as out:
+        with closing(_connect_rw(target)) as out:
             src.backup(out)
             out.execute("PRAGMA journal_mode=WAL")
 
@@ -201,6 +228,9 @@ def rebuild(source=None, *, apply=False) -> dict:
     counts = Counter()
     for sid, kind, path in sessions:
         if source and source != kind:
+            continue
+        if kind not in ("claude", "codex", "opencode") or not path:
+            counts["preserved"] += 1
             continue
         try:
             chunks = _read_history(kind, path, sid)

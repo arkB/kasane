@@ -3,6 +3,7 @@ import logging
 import sys
 import time
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 
 from . import chunker
@@ -103,14 +104,19 @@ def cmd_optimize(args: argparse.Namespace) -> None:
 def _iter_codex_session_files(
     sessions_dir: Path, min_mtime: float | None = None
 ) -> list[Path]:
-    files = []
+    files: list[tuple[float, str, Path]] = []
     for path in sessions_dir.rglob("*.jsonl"):
-        if not path.is_file():
+        try:
+            if not path.is_file():
+                continue
+            mtime = path.stat().st_mtime
+        except OSError:
             continue
-        if min_mtime is not None and path.stat().st_mtime < min_mtime:
+        if min_mtime is not None and mtime < min_mtime:
             continue
-        files.append(path)
-    return sorted(files, key=lambda path: (path.stat().st_mtime, str(path)))
+        files.append((mtime, str(path), path))
+    files.sort()
+    return [path for _, _, path in files]
 
 
 def _iter_opencode_sessions(
@@ -118,22 +124,23 @@ def _iter_opencode_sessions(
 ) -> list[tuple[str, int]]:
     import sqlite3
 
-    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
-    cursor = conn.cursor()
-    query = """
-        SELECT id, time_updated
-        FROM session
-        WHERE time_archived IS NULL
-    """
-    params: tuple[object, ...] = ()
-    if min_updated_ms is not None:
-        query += " AND time_updated >= ?"
-        params = (min_updated_ms,)
-    query += " ORDER BY time_updated ASC"
-    cursor.execute(query, params)
-    sessions = [(str(row[0]), int(row[1])) for row in cursor.fetchall()]
-    conn.close()
-    return sessions
+    with closing(
+        sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+    ) as conn:
+        conn.execute("PRAGMA busy_timeout=5000")
+        cursor = conn.cursor()
+        query = """
+            SELECT id, time_updated
+            FROM session
+            WHERE time_archived IS NULL
+        """
+        params: tuple[object, ...] = ()
+        if min_updated_ms is not None:
+            query += " AND time_updated >= ?"
+            params = (min_updated_ms,)
+        query += " ORDER BY time_updated ASC"
+        cursor.execute(query, params)
+        return [(str(row[0]), int(row[1])) for row in cursor.fetchall()]
 
 
 def _get_state_key(prefix: str, source_path: Path) -> str:
@@ -184,16 +191,21 @@ def _seed_watch_state(
 def _iter_claude_session_files(
     projects_dir: Path, min_mtime: float | None = None
 ) -> list[Path]:
-    files = []
+    files: list[tuple[float, str, Path]] = []
     for path in projects_dir.rglob("*.jsonl"):
-        if not path.is_file():
-            continue
         if "subagents" in path.parts:
             continue
-        if min_mtime is not None and path.stat().st_mtime < min_mtime:
+        try:
+            if not path.is_file():
+                continue
+            mtime = path.stat().st_mtime
+        except OSError:
             continue
-        files.append(path)
-    return sorted(files, key=lambda path: (path.stat().st_mtime, str(path)))
+        if min_mtime is not None and mtime < min_mtime:
+            continue
+        files.append((mtime, str(path), path))
+    files.sort()
+    return [path for _, _, path in files]
 
 
 def _get_latest_claude_mtime(projects_dir: Path) -> float | None:

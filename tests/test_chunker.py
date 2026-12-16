@@ -1,5 +1,5 @@
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from kasane import chunker
@@ -259,8 +259,7 @@ def test_extract_claude_session_info_without_timestamp(tmp_path):
     os.utime(jsonl_file, (1700000000.0, 1700000000.0))
     session_id, created_at = _extract_claude_session_info(jsonl_file)
     assert session_id == _generate_session_id("no_ts.jsonl")
-    from datetime import datetime
-    expected = datetime.fromtimestamp(1700000000.0)
+    expected = datetime.fromtimestamp(1700000000.0, tz=timezone.utc)
     assert created_at == expected
 
 
@@ -393,5 +392,4 @@ def test_parse_opencode_session_integration(tmp_path):
     assert "A: watcher 方式で使えます。" in chunks[0].chunk_text
     assert chunks[0].metadata["transcript_path"].startswith("opencode-db:")
     assert chunks[0].metadata["transcript_mtime"] == 1774541463.395
-    # created_at is local time, so compare without assuming the runner timezone.
-    assert created_at == datetime.fromtimestamp(1774540537313 / 1000)
+    assert created_at == datetime.fromtimestamp(1774540537313 / 1000, tz=timezone.utc)

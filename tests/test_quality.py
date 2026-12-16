@@ -268,3 +268,61 @@ def test_daily_retention_leaves_manual_backups_alone(db):
     maintenance.daily_backup()
     assert len(list(daily.parent.glob("*.bak"))) == 7
     assert daily.is_file() and manual.is_file()
+
+
+def test_rebuild_preserves_legacy_session_without_source(db):
+    legacy = storage.MemoryChunk("legacy", "old text", datetime.now(), {})
+    storage.insert_chunks([legacy], [[0.1] * 768])
+    report = maintenance.rebuild()
+    assert report == {"preserved": 1}
+
+
+def test_doctor_detects_vector_mismatch(db):
+    insert("a", "text")
+    with sqlite3.connect(db) as conn:
+        conn.enable_load_extension(True)
+        import sqlite_vec
+
+        sqlite_vec.load(conn)
+        conn.enable_load_extension(False)
+        conn.execute("DELETE FROM memories_vec")
+    with pytest.raises(RuntimeError, match="Vector index mismatch"):
+        maintenance.doctor()
+
+
+def test_mcp_accepts_null_optional_filters_and_blank_lines(db):
+    insert("s", "設定方法")
+    requests = [
+        {
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "search_memories",
+                "arguments": {
+                    "query": "設定",
+                    "source": None,
+                    "project": None,
+                    "since": None,
+                },
+            },
+        },
+        {
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "memory_stats", "arguments": None},
+        },
+    ]
+    data = "\n" + "\n\n".join(json.dumps(dict(r, jsonrpc="2.0")) for r in requests) + "\n"
+    result = subprocess.run(
+        [sys.executable, "-m", "kasane.mcp_server"],
+        input=data,
+        text=True,
+        capture_output=True,
+        timeout=5,
+        check=True,
+        env=dict(os.environ, KASANE_DB_PATH=str(db)),
+    )
+    responses = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [r["id"] for r in responses] == [1, 2]
+    assert "設定方法" in responses[0]["result"]["content"][0]["text"]
+    assert "Total memories: 1" in responses[1]["result"]["content"][0]["text"]

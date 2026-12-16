@@ -70,7 +70,7 @@ def get_model(allow_download: bool = False) -> SentenceTransformer:
     if _model is None:
         logger.info(f"Loading model {MODEL_NAME}...")
         try:
-            _model = _load_model(allow_download=allow_download)
+            _model = _load_model(allow_download=False)
             logger.info("Loaded model from local cache")
         except Exception as e:
             if not allow_download:

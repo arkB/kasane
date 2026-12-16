@@ -145,3 +145,31 @@ def test_server_returns_none_when_hybrid_search_raises(
 
     result = search_server.request_search("broken query")
     assert result is None
+
+
+def test_stalled_client_does_not_block_other_requests(
+    tmp_socket: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """送信しないクライアントが接続中でも別リクエストがタイムアウトせず応答する。"""
+    import socket
+    from kasane import search as search_module
+
+    memory = _make_memory(id=7, chunk_text="Q: ok?\nA: yes")
+    monkeypatch.setattr(
+        search_module,
+        "hybrid_search",
+        lambda query, top_k=5, use_vector=True: [memory],
+    )
+
+    search_server.start_search_server()
+    time.sleep(0.05)
+    assert tmp_socket.stat().st_mode & 0o777 == 0o600
+
+    stalled = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stalled.connect(str(tmp_socket))
+    try:
+        results = search_server.request_search("ok", timeout=0.3)
+        assert results is not None
+        assert results[0]["id"] == 7
+    finally:
+        stalled.close()

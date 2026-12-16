@@ -86,77 +86,76 @@ def init_db() -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     if not db_path.exists():
         db_path.touch(mode=0o600)
-    conn = _get_connection()
-    conn.execute("PRAGMA journal_mode=WAL")
-    cursor = conn.cursor()
-    cursor.executescript("""
-        CREATE TABLE IF NOT EXISTS memories (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            session_id TEXT NOT NULL,
-            chunk_text TEXT NOT NULL,
-            created_at DATETIME NOT NULL,
-            metadata JSON
-        );
+    with closing(_get_connection()) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        cursor = conn.cursor()
+        cursor.executescript("""
+            CREATE TABLE IF NOT EXISTS memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                chunk_text TEXT NOT NULL,
+                created_at DATETIME NOT NULL,
+                metadata JSON
+            );
 
-        CREATE TABLE IF NOT EXISTS import_state (
-            state_key TEXT PRIMARY KEY,
-            state_value TEXT NOT NULL
-        );
+            CREATE TABLE IF NOT EXISTS import_state (
+                state_key TEXT PRIMARY KEY,
+                state_value TEXT NOT NULL
+            );
 
-        CREATE INDEX IF NOT EXISTS idx_memories_session_id ON memories(session_id);
+            CREATE INDEX IF NOT EXISTS idx_memories_session_id ON memories(session_id);
 
-        CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-            chunk_text,
-            content='memories',
-            content_rowid='id',
-            tokenize='trigram'
-        );
+            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                chunk_text,
+                content='memories',
+                content_rowid='id',
+                tokenize='trigram'
+            );
 
-        CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0(
-            id INTEGER PRIMARY KEY,
-            embedding FLOAT[768]
-        );
-    """)
-    cursor.executescript("""
-            CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
-                INSERT INTO memories_fts(rowid, chunk_text) VALUES (new.id, new.chunk_text);
-            END;
-            CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
-                INSERT INTO memories_fts(memories_fts, rowid, chunk_text)
-                VALUES('delete', old.id, old.chunk_text);
-            END;
-            CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
-                INSERT INTO memories_fts(memories_fts, rowid, chunk_text)
-                VALUES('delete', old.id, old.chunk_text);
-                INSERT INTO memories_fts(rowid, chunk_text) VALUES (new.id, new.chunk_text);
-            END;
+            CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0(
+                id INTEGER PRIMARY KEY,
+                embedding FLOAT[768]
+            );
         """)
-    conn.commit()
-    conn.close()
+        cursor.executescript("""
+                CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+                    INSERT INTO memories_fts(rowid, chunk_text) VALUES (new.id, new.chunk_text);
+                END;
+                CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+                    INSERT INTO memories_fts(memories_fts, rowid, chunk_text)
+                    VALUES('delete', old.id, old.chunk_text);
+                END;
+                CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+                    INSERT INTO memories_fts(memories_fts, rowid, chunk_text)
+                    VALUES('delete', old.id, old.chunk_text);
+                    INSERT INTO memories_fts(rowid, chunk_text) VALUES (new.id, new.chunk_text);
+                END;
+            """)
+        conn.commit()
     logger.info(f"Database initialized at {db_path}")
 
 
 def get_session_import_info(session_id: str) -> SessionImportInfo | None:
-    conn = _get_connection(vector=False)
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT metadata FROM memories WHERE session_id = ? ORDER BY id LIMIT 1",
-        (session_id,),
-    )
-    row = cursor.fetchone()
-    if row is None:
-        conn.close()
-        return None
-    cursor.execute("SELECT COUNT(*) FROM memories WHERE session_id = ?", (session_id,))
-    chunk_count = cursor.fetchone()[0]
-    transcript_mtime = None
-    metadata_raw = row[0]
-    if metadata_raw:
-        metadata = json.loads(metadata_raw)
-        transcript_mtime_raw = metadata.get("transcript_mtime")
-        if transcript_mtime_raw is not None:
-            transcript_mtime = float(transcript_mtime_raw)
-    conn.close()
+    with closing(_get_connection(vector=False)) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT metadata FROM memories WHERE session_id = ? ORDER BY id LIMIT 1",
+            (session_id,),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return None
+        cursor.execute(
+            "SELECT COUNT(*) FROM memories WHERE session_id = ?", (session_id,)
+        )
+        chunk_count = cursor.fetchone()[0]
+        transcript_mtime = None
+        metadata_raw = row[0]
+        if metadata_raw:
+            metadata = json.loads(metadata_raw)
+            transcript_mtime_raw = metadata.get("transcript_mtime")
+            if transcript_mtime_raw is not None:
+                transcript_mtime = float(transcript_mtime_raw)
     return SessionImportInfo(
         chunk_count=chunk_count,
         transcript_mtime=transcript_mtime,
@@ -179,10 +178,9 @@ def delete_session(session_id: str, *, forget: bool = False) -> None:
                 "DELETE FROM import_state WHERE state_key = ?", ("pin:" + session_id,)
             )
         if memory_ids:
-            placeholders = ",".join("?" * len(memory_ids))
-            cursor.execute(
-                f"DELETE FROM memories_vec WHERE id IN ({placeholders})",
-                memory_ids,
+            cursor.executemany(
+                "DELETE FROM memories_vec WHERE id = ?",
+                [(memory_id,) for memory_id in memory_ids],
             )
         cursor.execute("DELETE FROM memories WHERE session_id = ?", (session_id,))
         conn.commit()
@@ -194,14 +192,11 @@ def delete_session(session_id: str, *, forget: bool = False) -> None:
 
 
 def get_import_state(state_key: str) -> str | None:
-    conn = _get_connection(vector=False)
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT state_value FROM import_state WHERE state_key = ?",
-        (state_key,),
-    )
-    row = cursor.fetchone()
-    conn.close()
+    with closing(_get_connection(vector=False)) as conn:
+        row = conn.execute(
+            "SELECT state_value FROM import_state WHERE state_key = ?",
+            (state_key,),
+        ).fetchone()
     if row is None:
         return None
     return row[0]
@@ -416,15 +411,14 @@ def pinned_sessions() -> set[str]:
 def get_memories_by_ids(ids: list[int]) -> dict[int, MemoryResult]:
     if not ids:
         return {}
-    conn = _get_connection(vector=False)
-    cursor = conn.cursor()
     placeholders = ",".join("?" * len(ids))
-    cursor.execute(
-        f"SELECT id, session_id, chunk_text, created_at, metadata FROM memories WHERE id IN ({placeholders})",
-        ids,
-    )
+    with closing(_get_connection(vector=False)) as conn:
+        rows = conn.execute(
+            f"SELECT id, session_id, chunk_text, created_at, metadata FROM memories WHERE id IN ({placeholders})",
+            ids,
+        ).fetchall()
     results = {}
-    for row in cursor.fetchall():
+    for row in rows:
         metadata: dict = {}
         if row[4]:
             try:
@@ -439,20 +433,17 @@ def get_memories_by_ids(ids: list[int]) -> dict[int, MemoryResult]:
             score=0.0,
             metadata=metadata,
         )
-    conn.close()
     return results
 
 
 def get_stats() -> dict:
     db_path = _resolve_db_path()
-    conn = _get_connection(vector=False)
-    cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) FROM memories")
-    total_memories = cursor.fetchone()[0]
-    cursor.execute("SELECT COUNT(DISTINCT session_id) FROM memories")
-    total_sessions = cursor.fetchone()[0]
+    with closing(_get_connection(vector=False)) as conn:
+        total_memories = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+        total_sessions = conn.execute(
+            "SELECT COUNT(DISTINCT session_id) FROM memories"
+        ).fetchone()[0]
     db_size = db_path.stat().st_size if db_path.exists() else 0
-    conn.close()
     return {
         "total_memories": total_memories,
         "total_sessions": total_sessions,
@@ -471,10 +462,8 @@ def format_stats(stats: dict) -> str:
 
 
 def optimize_db() -> None:
-    conn = _get_connection()
-    cursor = conn.cursor()
-    cursor.execute("VACUUM")
-    cursor.execute("ANALYZE")
-    conn.commit()
-    conn.close()
+    with closing(_get_connection()) as conn:
+        conn.execute("VACUUM")
+        conn.execute("ANALYZE")
+        conn.commit()
     logger.info("Database optimized")

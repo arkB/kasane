@@ -5,7 +5,8 @@ import os
 import re
 import sqlite3
 from collections.abc import Iterable
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -59,7 +60,9 @@ def parse_opencode_session(
 ) -> tuple[list[MemoryChunk], datetime]:
     db_path = Path(db_path)
     session_meta, messages = _load_opencode_session(db_path, session_id)
-    created_at = datetime.fromtimestamp(session_meta["time_created"] / 1000)
+    created_at = datetime.fromtimestamp(
+        session_meta["time_created"] / 1000, tz=timezone.utc
+    )
     session_updated = session_meta["time_updated"] / 1000
     pairs = _create_qa_pairs(messages)
     transcript_path = f"opencode-db:{db_path}#{session_id}"
@@ -82,7 +85,7 @@ def _generate_session_id(filename: str) -> str:
 
 def _extract_created_at(file_path: Path) -> datetime:
     mtime = os.path.getmtime(file_path)
-    return datetime.fromtimestamp(mtime)
+    return datetime.fromtimestamp(mtime, tz=timezone.utc)
 
 
 def _parse_iso8601(value: str) -> datetime:
@@ -257,52 +260,53 @@ def _load_codex_messages(file_path: Path) -> list[dict[str, str]]:
 def _load_opencode_session(
     db_path: Path, session_id: str
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
-    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT id, directory, time_created, time_updated FROM session WHERE id = ?",
-        (session_id,),
-    )
-    session_row = cursor.fetchone()
-    if session_row is None:
-        conn.close()
-        raise ValueError(f"OpenCode session not found: {session_id}")
+    with closing(
+        sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+    ) as conn:
+        conn.execute("PRAGMA busy_timeout=5000")
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, directory, time_created, time_updated FROM session WHERE id = ?",
+            (session_id,),
+        )
+        session_row = cursor.fetchone()
+        if session_row is None:
+            raise ValueError(f"OpenCode session not found: {session_id}")
 
-    cursor.execute(
-        """
-        SELECT
-            m.id,
-            m.time_created,
-            m.data,
-            p.time_created,
-            p.data
-        FROM message m
-        LEFT JOIN part p ON p.message_id = m.id
-        WHERE m.session_id = ?
-        ORDER BY m.time_created ASC, p.time_created ASC
-        """,
-        (session_id,),
-    )
+        cursor.execute(
+            """
+            SELECT
+                m.id,
+                m.time_created,
+                m.data,
+                p.time_created,
+                p.data
+            FROM message m
+            LEFT JOIN part p ON p.message_id = m.id
+            WHERE m.session_id = ?
+            ORDER BY m.time_created ASC, p.time_created ASC
+            """,
+            (session_id,),
+        )
 
-    message_map: dict[str, dict[str, Any]] = {}
-    message_order: list[str] = []
-    for (
-        message_id,
-        _message_time,
-        message_data_raw,
-        _part_time,
-        part_data_raw,
-    ) in cursor.fetchall():
-        if message_id not in message_map:
-            message_data = json.loads(message_data_raw)
-            message_map[message_id] = {
-                "role": message_data.get("role", ""),
-                "parts": [],
-            }
-            message_order.append(message_id)
-        if part_data_raw:
-            message_map[message_id]["parts"].append(json.loads(part_data_raw))
-    conn.close()
+        message_map: dict[str, dict[str, Any]] = {}
+        message_order: list[str] = []
+        for (
+            message_id,
+            _message_time,
+            message_data_raw,
+            _part_time,
+            part_data_raw,
+        ) in cursor.fetchall():
+            if message_id not in message_map:
+                message_data = json.loads(message_data_raw)
+                message_map[message_id] = {
+                    "role": message_data.get("role", ""),
+                    "parts": [],
+                }
+                message_order.append(message_id)
+            if part_data_raw:
+                message_map[message_id]["parts"].append(json.loads(part_data_raw))
 
     messages = []
     for message_id in message_order:

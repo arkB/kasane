@@ -16,6 +16,7 @@ result の各要素:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
@@ -64,10 +65,14 @@ def _handle_connection(conn: socket.socket) -> None:
                 return
             line = data.split(b"\n", 1)[0]
             request = json.loads(line.decode("utf-8"))
+            if not isinstance(request, dict):
+                raise ValueError("Invalid search request")
             query = str(request["query"])
             top_k = int(request.get("top_k", 5))
             use_vector = bool(request.get("use_vector", True))
-            filters = request.get("filters", {})
+            filters = request.get("filters") or {}
+            if not isinstance(filters, dict):
+                raise ValueError("Invalid search filters")
             if not 1 <= top_k <= 100 or set(filters) - {"source", "since", "project"}:
                 raise ValueError("Invalid search options")
             results = search.hybrid_search(
@@ -101,15 +106,17 @@ def _handle_connection(conn: socket.socket) -> None:
 
 def _serve(sock: socket.socket) -> None:
     """accept ループ。ソケットがクローズされるまで接続を受け付ける。"""
-    while True:
-        try:
-            conn, _ = sock.accept()
-        except OSError:
-            break
-        try:
-            _handle_connection(conn)
-        except Exception as e:
-            logger.warning(f"search server accept loop error: {e}")
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="kasane-search") as pool:
+        while True:
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                break
+            try:
+                pool.submit(_handle_connection, conn)
+            except Exception as e:
+                conn.close()
+                logger.warning(f"search server accept loop error: {e}")
 
 
 def start_search_server() -> threading.Thread:
@@ -132,9 +139,21 @@ def start_search_server() -> threading.Thread:
             else:
                 raise RuntimeError(f"Search server already active at {socket_path}")
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.bind(str(socket_path))
-    os.chmod(str(socket_path), 0o600)
-    sock.listen(10)
+    bound = False
+    try:
+        old_umask = os.umask(0o077)
+        try:
+            sock.bind(str(socket_path))
+            bound = True
+        finally:
+            os.umask(old_umask)
+        os.chmod(str(socket_path), 0o600)
+        sock.listen(10)
+    except Exception:
+        sock.close()
+        if bound:
+            socket_path.unlink(missing_ok=True)
+        raise
     thread = threading.Thread(target=_serve, args=(sock,), daemon=True)
     thread.start()
     logger.info(f"Search server listening on {socket_path}")
@@ -176,7 +195,10 @@ def request_search(
             sock.sendall(request.encode("utf-8") + b"\n")
             data = b""
             while b"\n" not in data:
-                sock.settimeout(max(0, deadline - time.monotonic()))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                sock.settimeout(remaining)
                 chunk = sock.recv(65536)
                 if not chunk:
                     break
