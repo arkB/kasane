@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 from collections.abc import Iterable
 from datetime import datetime
@@ -29,6 +30,7 @@ def parse_transcript(file_path: str | Path) -> tuple[list[MemoryChunk], datetime
         transcript_mtime=transcript_mtime,
         source="claude",
     )
+    _annotate(chunks, _project(file_path))
     logger.info(f"Parsed {len(chunks)} chunks from {file_path}")
     return chunks, created_at
 
@@ -47,6 +49,7 @@ def parse_codex_transcript(file_path: str | Path) -> tuple[list[MemoryChunk], da
         transcript_mtime=transcript_mtime,
         source="codex",
     )
+    _annotate(chunks, _project(file_path))
     logger.info(f"Parsed {len(chunks)} Codex chunks from {file_path}")
     return chunks, created_at
 
@@ -68,6 +71,7 @@ def parse_opencode_session(
         transcript_mtime=session_updated,
         source="opencode",
     )
+    _annotate(chunks, session_meta["directory"] or "")
     logger.info(f"Parsed {len(chunks)} OpenCode chunks from session {session_id}")
     return chunks, created_at
 
@@ -144,7 +148,7 @@ def _load_messages(file_path: Path) -> list[dict[str, str]]:
             except json.JSONDecodeError as e:
                 logger.warning(f"Invalid JSON at line {line_num}: {e}")
                 continue
-            if obj.get("isSidechain") is True:
+            if obj.get("isSidechain") is True or obj.get("isMeta") is True:
                 continue
 
             obj_type = obj.get("type")
@@ -232,8 +236,19 @@ def _load_codex_messages(file_path: Path) -> list[dict[str, str]]:
             if role not in ("user", "assistant"):
                 continue
             content = _join_content_parts(payload.get("content", []))
-            if role == "user" and _is_codex_meta_message(content):
+            if role == "assistant" and payload.get("phase") == "commentary":
                 continue
+            if role == "user":
+                content = re.sub(
+                    r"^\s*<(environment_context|codex_internal_context)\b[^>]*>.*?</\1>\s*",
+                    "",
+                    content,
+                    flags=re.S,
+                )
+                if _is_codex_meta_message(content) or content.startswith(
+                    "# AGENTS.md instructions for "
+                ):
+                    continue
             if content:
                 messages.append({"role": str(role), "content": content})
     return messages
@@ -242,7 +257,7 @@ def _load_codex_messages(file_path: Path) -> list[dict[str, str]]:
 def _load_opencode_session(
     db_path: Path, session_id: str
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
     cursor = conn.cursor()
     cursor.execute(
         "SELECT id, directory, time_created, time_updated FROM session WHERE id = ?",
@@ -271,7 +286,13 @@ def _load_opencode_session(
 
     message_map: dict[str, dict[str, Any]] = {}
     message_order: list[str] = []
-    for message_id, _message_time, message_data_raw, _part_time, part_data_raw in cursor.fetchall():
+    for (
+        message_id,
+        _message_time,
+        message_data_raw,
+        _part_time,
+        part_data_raw,
+    ) in cursor.fetchall():
         if message_id not in message_map:
             message_data = json.loads(message_data_raw)
             message_map[message_id] = {
@@ -311,28 +332,42 @@ def _load_opencode_session(
 
 def _create_qa_pairs(messages: list[dict[str, str]]) -> list[dict[str, str]]:
     pairs = []
-    i = 0
-    while i < len(messages):
-        msg = messages[i]
-        role = msg["role"].lower()
-        if role in ("human", "user"):
-            human_text = msg["content"]
-            assistant_text = ""
-            j = i + 1
-            while j < len(messages):
-                next_role = messages[j]["role"].lower()
-                if next_role in ("human", "user"):
-                    break
-                if next_role in ("assistant", "ai"):
-                    assistant_text = messages[j]["content"]
-                    j += 1
-                    break
-                j += 1
-            pairs.append({"human": human_text, "assistant": assistant_text})
-            i = j
-        else:
-            i += 1
+    for message in messages:
+        role = message["role"].lower()
+        if role in ("user", "human"):
+            pairs.append({"human": message["content"], "assistant": ""})
+        elif role in ("assistant", "ai"):
+            # Truncated or resumed transcripts may begin with an answer.
+            if not pairs:
+                pairs.append({"human": "", "assistant": ""})
+            # Claude and OpenCode can emit several assistant messages per turn.
+            pair = pairs[-1]
+            pair["assistant"] = (
+                pair["assistant"] + "\n\n" + message["content"]
+            ).strip()
     return pairs
+
+
+def _project(file_path: Path) -> str:
+    with file_path.open(encoding="utf-8") as stream:
+        for line in stream:
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(item, dict):
+                continue
+            meta = item.get("payload") if item.get("type") == "session_meta" else item
+            if isinstance(meta, dict) and meta.get("cwd"):
+                return str(meta["cwd"])
+    return ""
+
+
+def _annotate(chunks: list[MemoryChunk], directory: str) -> None:
+    for chunk in chunks:
+        chunk.metadata.update(
+            project=Path(directory).name, cwd=directory, parser_version=2
+        )
 
 
 def _split_into_chunks(
@@ -391,8 +426,12 @@ def _split_long_text(
     source: str | None = None,
 ) -> list[MemoryChunk]:
     chunks = []
-    human_parts = _split_by_boundaries(human_text, "human")
-    assistant_parts = _split_by_boundaries(assistant_text, "assistant")
+    # Bound even a single long paragraph, including the question and answer labels.
+    budget = MAX_CHUNK_CHARS - len("Q: \nA: ")
+    human_budget = max(budget // 2, budget - len(assistant_text))
+    answer_budget = max(budget // 2, budget - len(human_text))
+    human_parts = _split_by_boundaries(human_text, human_budget)
+    assistant_parts = _split_by_boundaries(assistant_text, answer_budget)
     n_parts = max(len(human_parts), len(assistant_parts))
     for i in range(n_parts):
         h_part = human_parts[i] if i < len(human_parts) else ""
@@ -414,22 +453,14 @@ def _split_long_text(
     return chunks
 
 
-def _split_by_boundaries(text: str, context: str = "") -> list[str]:
-    if len(text) <= MAX_CHUNK_CHARS:
-        return [text]
-    paragraphs = text.split("\n\n")
+def _split_by_boundaries(text: str, limit: int = MAX_CHUNK_CHARS) -> list[str]:
     parts = []
-    current = ""
-    for para in paragraphs:
-        if len(current) + len(para) + 2 > MAX_CHUNK_CHARS:
-            if current:
-                parts.append(current.strip())
-            current = para
-        else:
-            if current:
-                current += "\n\n" + para
-            else:
-                current = para
-    if current:
-        parts.append(current.strip())
+    start = 0
+    while len(text) - start > limit:
+        end = text.rfind("\n\n", start + limit // 2, start + limit)
+        start_next = end + 2 if end > start else start + limit
+        parts.append(text[start:start_next])
+        start = start_next
+    if start < len(text):
+        parts.append(text[start:])
     return parts

@@ -13,9 +13,37 @@ logger = logging.getLogger(__name__)
 MODEL_NAME = "cl-nagoya/ruri-v3-310m"
 _model: SentenceTransformer | None = None
 _encode_lock = threading.Lock()
+_worker = None
+
+
+def configure_watcher() -> None:
+    """待機時間がゼロなら常駐、それ以外は必要時だけモデルを起動する。"""
+    global _worker
+    raw = os.environ.get("KASANE_MODEL_IDLE_SECONDS", "120")
+    try:
+        idle_seconds = int(raw)
+        if idle_seconds < 0:
+            raise ValueError
+    except ValueError:
+        logger.warning(
+            "KASANE_MODEL_IDLE_SECONDS must be a non-negative integer, got %r; "
+            "using 120",
+            raw,
+        )
+        idle_seconds = 120
+    if idle_seconds == 0:
+        get_model()
+        return
+
+    from .inference import IdleWorker
+
+    _worker = IdleWorker(idle_seconds)
 
 
 def _load_model(allow_download: bool) -> SentenceTransformer:
+    os.environ.setdefault("OMP_NUM_THREADS", "2")
+    os.environ.setdefault("MKL_NUM_THREADS", "2")
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     from sentence_transformers import SentenceTransformer
 
     if allow_download:
@@ -55,20 +83,48 @@ def get_model(allow_download: bool = False) -> SentenceTransformer:
     return _model
 
 
+def _encode_batch(batch: list[str]) -> list[list[float]]:
+    return (
+        get_model()
+        .encode(
+            batch,
+            batch_size=len(batch),
+            normalize_embeddings=True,
+            show_progress_bar=False,
+        )
+        .tolist()
+    )
+
+
 def encode(
     texts: str | list[str],
     prefix: Literal["query"] | Literal["passage"] = "passage",
 ) -> list[list[float]] | list[float]:
     """テキストをベクトル化する。並行呼び出しを直列化するためロックを保持する。"""
-    model = get_model()
-    with _encode_lock:
-        if isinstance(texts, str):
-            prefixed_text = f"{prefix}: {texts}"
-            embedding = model.encode(prefixed_text, normalize_embeddings=True)
-            return embedding.tolist()
-        prefixed_texts = [f"{prefix}: {t}" for t in texts]
-        embeddings = model.encode(prefixed_texts, normalize_embeddings=True)
-        return embeddings.tolist()
+    single = isinstance(texts, str)
+    items = [texts] if single else texts
+    batch_size = max(1, int(os.environ.get("KASANE_BATCH_SIZE", "2")))
+    embeddings = []
+    start = 0
+    while start < len(items):
+        end = min(start + batch_size, len(items))
+        # Avoid padding a whole batch to the length of a large transcript chunk.
+        for index in range(start, end):
+            if len(items[index]) > 1024:
+                end = max(start + 1, index)
+                break
+        batch = [f"{prefix}: {t}" for t in items[start:end]]
+        start = end
+        if _worker is not None:
+            embeddings.extend(_worker.run(batch, query=prefix == "query"))
+            continue
+        if not _encode_lock.acquire(blocking=prefix != "query"):
+            raise RuntimeError("Embedding worker busy")
+        try:
+            embeddings.extend(_encode_batch(batch))
+        finally:
+            _encode_lock.release()
+    return embeddings[0] if single else embeddings
 
 
 def warmup() -> None:

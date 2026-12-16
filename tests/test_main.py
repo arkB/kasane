@@ -310,7 +310,7 @@ def test_import_claude_sessions_skips_unsettled_file(tmp_path, monkeypatch):
     imported, skipped, max_mtime = main._import_claude_sessions(tmp_path)
     assert imported == 0
     assert skipped == 1
-    assert max_mtime is not None
+    assert max_mtime is None
 
 
 def test_import_claude_sessions_skips_current_session(tmp_path, monkeypatch):

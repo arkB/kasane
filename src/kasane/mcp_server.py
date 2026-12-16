@@ -19,6 +19,14 @@ SEARCH_TOOL = {
                 "type": "string",
                 "description": "Search query in Japanese or English.",
             },
+            "source": {"type": "string", "enum": ["claude", "codex", "opencode"]},
+            "project": {"type": "string"},
+            "since": {"type": "string", "description": "ISO date or e.g. 90d"},
+            "use_vector": {
+                "type": "boolean",
+                "default": False,
+                "description": "Try hybrid search via the watcher.",
+            },
             "top_k": {
                 "type": "integer",
                 "minimum": 1,
@@ -39,47 +47,47 @@ STATS_TOOL = {
 
 
 def _read_message() -> dict[str, Any] | None:
-    content_length: int | None = None
-    while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
-            return None
-        if line in (b"\r\n", b"\n"):
-            break
-        header = line.decode("utf-8").strip()
-        if header.lower().startswith("content-length:"):
-            content_length = int(header.split(":", 1)[1].strip())
-    if content_length is None:
-        raise ValueError("Missing Content-Length header")
-    payload = sys.stdin.buffer.read(content_length)
-    if not payload:
+    line = sys.stdin.buffer.readline()
+    if not line:
         return None
-    return json.loads(payload.decode("utf-8"))
+    message = json.loads(line)
+    if not isinstance(message, dict):
+        raise TypeError("Expected a JSON-RPC object")
+    return message
 
 
 def _write_message(message: dict[str, Any]) -> None:
-    body = json.dumps(message, ensure_ascii=False).encode("utf-8")
-    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii"))
-    sys.stdout.buffer.write(body)
+    sys.stdout.buffer.write(
+        json.dumps(message, ensure_ascii=False).encode("utf-8") + b"\n"
+    )
     sys.stdout.buffer.flush()
 
 
 def _error_response(message_id: Any, code: int, text: str) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": message_id, "error": {"code": code, "message": text}}
+    return {
+        "jsonrpc": "2.0",
+        "id": message_id,
+        "error": {"code": code, "message": text},
+    }
 
 
-def _format_search_results(query: str, top_k: int) -> str:
-    storage.init_db()
-    return search.format_results(query, search.hybrid_search(query, top_k=top_k))
+def _format_search_results(
+    query: str, top_k: int, use_vector: bool = False, **filters
+) -> str:
+    return search.format_results(
+        query, search.lookup(query, top_k, use_vector=use_vector, **filters)
+    )
 
 
 def _format_stats() -> str:
-    storage.init_db()
+    storage.ensure_readable()
     return storage.format_stats(storage.get_stats())
 
 
 def _handle_initialize(message_id: Any, params: dict[str, Any]) -> dict[str, Any]:
-    protocol_version = params.get("protocolVersion", DEFAULT_PROTOCOL_VERSION)
+    protocol_version = params.get("protocolVersion")
+    if protocol_version not in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
+        protocol_version = DEFAULT_PROTOCOL_VERSION
     return {
         "jsonrpc": "2.0",
         "id": message_id,
@@ -97,11 +105,29 @@ def _handle_tools_call(message_id: Any, params: dict[str, Any]) -> dict[str, Any
     if name == "search_memories":
         query = arguments.get("query")
         if not isinstance(query, str) or not query.strip():
-            return _error_response(message_id, -32602, "query must be a non-empty string")
+            return _error_response(
+                message_id, -32602, "query must be a non-empty string"
+            )
         top_k = arguments.get("top_k", 5)
-        if not isinstance(top_k, int):
-            return _error_response(message_id, -32602, "top_k must be an integer")
-        text = _format_search_results(query=query.strip(), top_k=max(1, min(top_k, 20)))
+        if type(top_k) is not int or not 1 <= top_k <= 20:
+            return _error_response(
+                message_id, -32602, "top_k must be an integer between 1 and 20"
+            )
+        use_vector = arguments.get("use_vector", False)
+        if not isinstance(use_vector, bool):
+            return _error_response(message_id, -32602, "use_vector must be boolean")
+        filters = {
+            k: arguments[k] for k in ("source", "project", "since") if k in arguments
+        }
+        if any(not isinstance(v, str) for v in filters.values()):
+            return _error_response(message_id, -32602, "Expected string filters")
+        if "source" in filters and filters["source"] not in (
+            "claude",
+            "codex",
+            "opencode",
+        ):
+            return _error_response(message_id, -32602, "Invalid source")
+        text = _format_search_results(query.strip(), top_k, use_vector, **filters)
     elif name == "memory_stats":
         text = _format_stats()
     else:
@@ -151,10 +177,29 @@ def _handle_request(message: dict[str, Any]) -> dict[str, Any] | None:
 
 def main() -> None:
     while True:
-        message = _read_message()
+        try:
+            message = _read_message()
+        except ValueError:
+            _write_message(_error_response(None, -32700, "Parse error"))
+            continue
+        except TypeError:
+            _write_message(_error_response(None, -32600, "Invalid request"))
+            continue
         if message is None:
             break
-        response = _handle_request(message)
+        if message.get("jsonrpc") != "2.0" or not isinstance(
+            message.get("method"), str
+        ):
+            _write_message(
+                _error_response(message.get("id"), -32600, "Invalid request")
+            )
+            continue
+        if "id" not in message:
+            continue
+        try:
+            response = _handle_request(message)
+        except (AttributeError, TypeError, ValueError):
+            response = _error_response(message["id"], -32602, "Invalid params")
         if response is not None:
             _write_message(response)
 

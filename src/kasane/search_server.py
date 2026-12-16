@@ -1,7 +1,6 @@
 """ウォームサーチサーバー。
 
-watcher daemon がモデルを常駐させ、search コマンドがソケット越しに
-ハイブリッド検索を委譲することで、コールドスタートのモデルロード（~7.5 秒）を回避する。
+watcher は検索と取り込みで推論用プロセスを共有し、待機中に解放する。
 
 プロトコル（1 コネクション 1 リクエスト）:
   - クライアント → サーバー: JSON 1 行 + "\\n"
@@ -22,6 +21,7 @@ import logging
 import os
 import socket
 import threading
+import time
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -40,7 +40,9 @@ def get_socket_path() -> Path:
         return Path(override)
     from .storage import _resolve_db_path
 
-    return _resolve_db_path().parent / "kasane-search.sock"
+    db = _resolve_db_path().resolve()
+    name = "kasane-search.sock" if db.name == "memory.db" else f"{db.name}.sock"
+    return db.parent / name
 
 
 def _handle_connection(conn: socket.socket) -> None:
@@ -48,6 +50,7 @@ def _handle_connection(conn: socket.socket) -> None:
     from . import search
 
     with conn:
+        conn.settimeout(1.0)
         try:
             data = b""
             while b"\n" not in data:
@@ -55,6 +58,8 @@ def _handle_connection(conn: socket.socket) -> None:
                 if not chunk:
                     break
                 data += chunk
+                if len(data) > 65536:
+                    raise ValueError("Request too large")
             if not data:
                 return
             line = data.split(b"\n", 1)[0]
@@ -62,7 +67,12 @@ def _handle_connection(conn: socket.socket) -> None:
             query = str(request["query"])
             top_k = int(request.get("top_k", 5))
             use_vector = bool(request.get("use_vector", True))
-            results = search.hybrid_search(query, top_k=top_k, use_vector=use_vector)
+            filters = request.get("filters", {})
+            if not 1 <= top_k <= 100 or set(filters) - {"source", "since", "project"}:
+                raise ValueError("Invalid search options")
+            results = search.hybrid_search(
+                query, top_k=top_k, use_vector=use_vector, **filters
+            )
             result_dicts = [
                 {
                     "id": r.id,
@@ -75,8 +85,11 @@ def _handle_connection(conn: socket.socket) -> None:
                 for r in results
             ]
             response = json.dumps({"ok": True, "results": result_dicts})
-            logger.info(f"search request: query={query!r} results={len(results)}")
+            logger.debug("Search results: %d", len(results))
             conn.sendall(response.encode("utf-8") + b"\n")
+        except (BrokenPipeError, ConnectionResetError):
+            # The client may already have returned FTS results during startup.
+            return
         except Exception as e:
             logger.warning(f"search server handler error: {e}")
             try:
@@ -102,11 +115,22 @@ def _serve(sock: socket.socket) -> None:
 def start_search_server() -> threading.Thread:
     """ウォームサーチサーバーをデーモンスレッドで起動する。
 
-    既存のソケットファイルがあれば削除してから再作成する。
+    応答しない古いソケットだけを再作成する。
     ソケットのパーミッションは 0o600 に設定する。
     """
     socket_path = get_socket_path()
-    socket_path.unlink(missing_ok=True)
+    if socket_path.exists():
+        if not socket_path.is_socket():
+            raise FileExistsError(socket_path)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.2)
+            try:
+                probe.connect(str(socket_path))
+            except OSError:
+                # Refused, timed out or vanished: no live server owns the path.
+                socket_path.unlink(missing_ok=True)
+            else:
+                raise RuntimeError(f"Search server already active at {socket_path}")
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.bind(str(socket_path))
     os.chmod(str(socket_path), 0o600)
@@ -121,7 +145,8 @@ def request_search(
     query: str,
     top_k: int = 5,
     use_vector: bool = True,
-    timeout: float = 15.0,
+    timeout: float | None = None,
+    filters: dict | None = None,
 ) -> list[dict] | None:
     """ウォームサーチサーバーに検索を委譲する。
 
@@ -133,16 +158,25 @@ def request_search(
         socket_path = get_socket_path()
         if not socket_path.exists():
             return None
+        if timeout is None:
+            timeout = float(os.environ.get("KASANE_VECTOR_TIMEOUT", "0.7"))
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
+        deadline = time.monotonic() + timeout
         try:
+            sock.settimeout(timeout)
             sock.connect(str(socket_path))
             request = json.dumps(
-                {"query": query, "top_k": top_k, "use_vector": use_vector}
+                {
+                    "query": query,
+                    "top_k": top_k,
+                    "use_vector": use_vector,
+                    "filters": filters or {},
+                }
             )
             sock.sendall(request.encode("utf-8") + b"\n")
             data = b""
             while b"\n" not in data:
+                sock.settimeout(max(0, deadline - time.monotonic()))
                 chunk = sock.recv(65536)
                 if not chunk:
                     break

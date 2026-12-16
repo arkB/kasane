@@ -37,6 +37,9 @@ uv run kasane search --query "Tailscale 設定"
 # 基本検索（デフォルト top_k=5）
 uv run kasane search --query "Tailscale の設定方法"
 
+# watcher で意味検索も行う
+uv run kasane search --vector --query "以前のネットワーク構成"
+
 # 結果数を変更
 uv run kasane search --query "Python 非同期処理" --top-k 10
 ```
@@ -115,7 +118,7 @@ uv run kasane watch-all --interval 30
 - 以後は `watch-all` を常駐させて、新しい更新だけを軽く追う
 - `watch-all` は初回起動時に現在位置を seed するため、未取り込みの古い履歴まで自動で掘り返さない
 - 更新中の session は一定時間 settle するまで保留するため、進行中の長い会話を毎回再埋め込みしない
-- Claude Code / Codex / OpenCode は同一プロセスで監視するので、埋め込みモデルのメモリ常駐も 1 本で済む
+- Claude Code / Codex / OpenCode は同じ watcher で監視し、推論用プロセスを共有する
 
 #### systemd ユーザーユニットによる常駐
 
@@ -129,6 +132,71 @@ systemctl --user stop kasane-codex-watch.service
 cp systemd/kasane-watch.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now kasane-watch.service
+```
+
+### 検索範囲と前後の会話
+
+```bash
+kasane search --query "認証 設定" --project kasane --since 90d
+kasane search --query "デプロイ" --source codex --since 2026-01-01 --vector
+kasane context 123 --before 2 --after 3
+```
+
+- 検索結果の `id` はチャンクの番号。`context` は同じセッション内の前後を保存順に表示する。
+- `--project` は記録された作業ディレクトリの末尾名か絶対パスと一致するものを選ぶ。古い記憶で作業ディレクトリが不明な場合は対象外になる。
+- `--source` は `claude`、`codex`、`opencode` のいずれか。`--since` はセッションの作成日時を基準にする。
+- 空白区切りの複数語はどれかに一致したものから、一致語の多い候補を優先する。1〜2文字の語は本文も走査する。本文が完全に同じ候補は1件だけ表示する。
+- MCP は `uv run python -m kasane.mcp_server` で起動する。標準入出力で1行ごとにJSON-RPCを送受信する。`search_memories` にも `project`、`source`、`since` を渡せる。
+
+### セッションの管理
+
+```bash
+kasane pin SESSION_ID
+kasane unpin SESSION_ID
+kasane forget SESSION_ID --yes
+```
+
+検索結果の `session` の値を指定する。`pin` は検索候補に入ったセッションのスコアを1.5倍にする。
+`forget` はそのセッションをDBと検索インデックスから削除し、同じIDの再取り込みを抑止する。
+元の会話ファイルと既存バックアップには内容が残る。削除前のバックアップを復元すると再取り込みの抑止も戻る。
+
+### 診断と再構築
+
+```bash
+kasane doctor
+kasane doctor --coverage
+kasane rebuild --source codex
+kasane rebuild --source codex --apply
+```
+
+`doctor` はSQLite、全文インデックス、ベクトルIDの対応を検査する。`parser_v2_sessions` は新しいパーサーで保存されたセッション数。
+`--coverage` は更新時刻が一致するCodex履歴の最終回答を保存済みの回答本文と照合し、未確認の件数を出す。欠落を検出すると終了コード1を返す。
+
+`rebuild` は既存DBが記録している履歴の読み直しを試す。既定はプレビュー。
+`--apply` では先にバックアップを作り、更新時刻が同じ履歴も解析する。本文が一致するベクトルは再利用し、新規分の計算が終わったセッションから反映する。
+元ファイルがない、会話を抽出できない、IDが一致しない場合は既存データを保持する。未登録の過去履歴には `import-*` を使う。
+再構築はCPUとメモリを使う。途中で停止した場合は同じコマンドを再実行できる。
+
+### バックアップと復元
+
+```bash
+kasane backup
+kasane backup --output /path/to/new-backup.db
+kasane restore /path/to/backup.db --yes
+```
+
+手動バックアップは既定でDBの隣の `backups/` に作成する。既存ファイルは上書きしない。
+復元前にwatcher、再構築などの書き込み処理を停止する。復元時も現在のDBのバックアップを作成する。復元後に `kasane doctor` で検査し、watcherを起動する。
+
+付属のユーザーユニットは `~/dev/kasane` の仮想環境を使用する。日次バックアップは専用ディレクトリで直近7回分を保持する。手動バックアップは自動削除しない。
+
+```bash
+install -Dm644 -t ~/.config/systemd/user systemd/kasane-backup.{service,timer} systemd/kasane-rebuild.service
+systemctl --user daemon-reload
+systemctl --user enable --now kasane-backup.timer
+# 任意で全ソースの再構築と最終回答の照合を1回実行
+systemctl --user start --no-block kasane-rebuild.service
+journalctl --user -u kasane-rebuild.service -n 10
 ```
 
 ### 補助コマンド
@@ -153,33 +221,35 @@ uv run kasane optimize
 kasane の DB path は以下の優先順位で決まる。
 
 1. `KASANE_DB_PATH` が設定されていれば、その値を使う
-2. 未設定時はリポジトリ内の `data/memory.db` を使う
+2. `~/.config/kasane/db-path` に絶対パスを1行で記載すると、CLI、MCP、watcher で共有できる
+3. 両方とも未設定なら、ソースチェックアウトでは `data/memory.db` を使う
 
-付属の systemd watcher は `KASANE_DB_PATH=/home/karaki/dev/data/memory.db` を指定している。
-CLI でも同じ DB を使う場合は、この環境変数を設定する。
-この repository の systemd unit を user service に反映するには、手動で unit を
-install し、必要に応じて `systemctl --user daemon-reload` と service restart を行う。
-この作業は自動では行わない。
+以前の systemd unit で DB を指定していた場合、**unit の更新前に**既存の DB パスを
+上記の設定ファイルに保存する。DB 自体の移動や再作成は不要。設定変更後は watcher を再起動する。
+環境変数でパスを上書きする場合は、各プロセスに同じ値を渡す。
 
-## ウォームサーチ（search コマンドの高速化）
+## 検索と取り込み
 
-`search` コマンドは初回起動時に埋め込みモデル（~1.9GB）をロードするため約 7.5 秒かかる。
-`watch-all`（または `watch-claude` / `watch-codex` / `watch-opencode`）が常駐している場合は、
-モデルがすでにメモリ上に展開されており、検索を Unix ドメインソケット越しに委譲することでサブ秒で応答する。
-
-### ソケットパス
-
-| 設定方法 | パス |
-|----------|------|
-| デフォルト | `<DB ファイルと同じディレクトリ>/kasane-search.sock` |
-| 環境変数で上書き | `KASANE_SEARCH_SOCKET=/path/to/kasane-search.sock` |
-
-### 動作
-
-- `search` コマンドはまずソケットへの接続を試みる
-- watcher が起動していればウォームパス（ソケット経由）で即時応答する
-- watcher が起動していなければフォールバックとしてインプロセス検索を行う（従来どおり ~7.5 秒）
-- フォールバックは自動で行われるため、ユーザーの操作は不要
+- CLI と MCP の既定はローカルの全文検索。従来の `--no-vector` も使える。
+- `search --vector` または MCP の `use_vector: true` で常駐 watcher にハイブリッド検索を依頼する。
+  watcher が停止中、モデルが取り込み中、またはソケットの応答待ちが 0.7 秒を超えた場合は全文検索を使う。
+  検索クライアントはモデルをロードしない。
+- watcher は最初の意味検索か取り込み時に推論プロセスを起動し、最後の推論から120秒後に解放する。
+  モデルが解放されている間の意味検索は、裏でモデルの読み込みを始めてすぐ全文検索の結果を返す。
+  読み込みが終わると（数秒）、以降の `--vector` 検索はベクトル検索を併用する。
+- watcher 側の `KASANE_MODEL_IDLE_SECONDS` で待機秒数を変更できる。0 で起動時からモデルを常駐させる。
+  不正な値の場合は警告を出して120秒を使う。
+  systemd ではサービスの環境変数を変更後に watcher を再起動する。履歴再構築は別プロセスで実行し、完了時にメモリを解放する。
+- ソケットは DB と同じディレクトリに置く。`memory.db` では `kasane-search.sock`、
+  その他の DB では `<ファイル名>.sock` を使う。`KASANE_SEARCH_SOCKET` で上書きできる。
+- watcher は更新から120秒経過したセッションを古い順に取り込む。監視時の件数上限は
+  1回の処理で取り込む件数に適用する。手動の `import-*` は従来どおり最新 N 件を対象とする。
+- 取り込みに失敗したセッションは次の周期で再試行し、それより新しい取り込み位置へは進まない。
+  同じ更新時刻のまま3回失敗したセッションは、次に更新されるまで再試行しない。
+- 更新時は同じセッション内で本文が一致するベクトルを再利用する。新規分の推論が成功してから、
+  本文・メタデータ・検索インデックスをまとめて更新する。
+- 推論の既定バッチサイズは2件。1,024文字を超えるチャンクは1件ずつ処理する。`KASANE_BATCH_SIZE` で変更できる。
+  `OMP_NUM_THREADS` と `MKL_NUM_THREADS` は未設定時に2を使う。
 
 ### セキュリティ
 
@@ -189,13 +259,13 @@ install し、必要に応じて `systemctl --user daemon-reload` と service re
 
 - **埋め込み**: Ruri v3-310M（日本語特化、ローカル実行）
 - **データベース**: SQLite（FTS5 + sqlite-vec、WAL モード）
-- **検索**: キーワード検索 + ベクトル検索のハイブリッド（RRF統合）
-- **時間減衰**: 30日半減期
+- **検索**: 全文検索、任意でベクトル検索を併用
+- **時間減衰**: 30日ごとに新しさの加点を半減し、元スコアの80%以上を保持
 - **ウォームサーチ**: watcher daemon がソケットサーバーを常駐、search コマンドが委譲
 
 ## 注意事項
 
 - `memory.db` は個人データを含むため、場所に関係なく git に commit しない
-- 監査スクリプトの既定の DB は repo 外の `../data/memory.db`
+- 監査スクリプトもCLIと同じDB設定を参照する
 - 外部 API（OpenAI Embeddings 等）は使用しない
 - LLM による要約は行わない

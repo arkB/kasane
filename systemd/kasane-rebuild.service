@@ -1,0 +1,13 @@
+[Unit]
+Description=Rebuild kasane history and verify restored Codex answers
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/dev/kasane
+Nice=15
+CPUQuota=180%
+UMask=0077
+Environment=HF_HUB_OFFLINE=1
+TimeoutStartSec=infinity
+ExecStart=%h/dev/kasane/.venv/bin/kasane rebuild --apply
+ExecStartPost=%h/dev/kasane/.venv/bin/kasane doctor --coverage

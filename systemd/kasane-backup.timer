@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily kasane database check and backup
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target

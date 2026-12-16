@@ -40,7 +40,7 @@ kasane は Claude Code のセッション間で会話の記憶を永続化する
 ```
 セッション開始 or ユーザーが明示的に検索
   → CLI の search コマンド実行
-  → キーワード検索（FTS5）+ ベクトル検索（sqlite-vec、query: prefix 付き）
+  → キーワード検索（FTS5）。--vector 指定時はベクトル検索も併用
   → RRF + 時間減衰で統合
   → 上位 N 件のチャンクテキストを標準出力に返す（所定のフォーマット）
   → CLAUDE.md 内のカスタムスラッシュコマンド定義により
@@ -89,8 +89,7 @@ kasane/
 │   └── test_storage.py
 ```
 
-DB は `KASANE_DB_PATH` を優先し、未設定時はリポジトリ内の `data/memory.db` を使う。
-付属の systemd watcher は `/home/karaki/dev/data/memory.db` を明示している。
+DB は `KASANE_DB_PATH`、`~/.config/kasane/db-path`、リポジトリ内の `data/memory.db` の順に解決する。
 
 ### データベーススキーマ
 
@@ -152,7 +151,8 @@ cursor.execute(
 
 #### 二重保存防止
 
-保存処理の冒頭で `SELECT 1 FROM memories WHERE session_id = ? LIMIT 1` を実行し、存在すれば保存処理全体をスキップする。Hook は 1 セッションにつき 1 回だけ発火する設計のため、アプリケーション層のチェックで十分であり、DB 制約によるフォールバックは設けない。
+更新時刻を比較し、同じセッション内で本文が変わっていないチャンクのベクトルを再利用する。
+差分の推論後にセッションの状態を再確認し、削除・更新・挿入を単一トランザクションで確定する。
 
 #### created_at のセマンティクス
 
@@ -210,7 +210,7 @@ cursor.execute(
   - prefix を付けないとベクトル検索の精度が大幅に低下する
 - `normalize_embeddings=True` を指定する（コサイン類似度に必要）
 - モデルのシングルトン化:
-  - モジュールレベルで遅延ロードし、複数回の呼び出しでモデルを再ロードしない
+  - watcher では推論用プロセスを共有し、既定で120秒間の待機後に解放する。設定は README を参照。
 
 ### storage.py — データ永続化
 
@@ -220,9 +220,9 @@ cursor.execute(
 - FTS5 同期トリガーをスキーマ初期化に含める（上記スキーマ参照）
 - トランザクション単位: 1 セッション分のチャンクを一括 insert
 - memories と memories_vec の ID 同期は `lastrowid` で行う（上記手順参照）
-- 二重保存防止: session_id の存在チェック → 存在すれば保存処理全体をスキップ
+- セッションの更新時刻と本文に基づいて差分を保存する
 - created_at にはセッション実施日時を明示的に指定する（DEFAULT 不使用）
-- DB path は `KASANE_DB_PATH` が最優先。未設定時は repo 内の `data/memory.db`
+- DB path は `KASANE_DB_PATH` が最優先。次に `~/.config/kasane/db-path` を確認する
 - 将来的に XDG data directory へ移行する可能性はあるが、現時点では default path
   を変更しない
 
@@ -261,29 +261,22 @@ def time_decay(days_old: float, half_life: float = 30.0) -> float:
     return math.pow(0.5, days_old / half_life)
 ```
 
-- 半減期: 30 日
-- 30 日前の記憶 → スコア × 0.5
-- 60 日前の記憶 → スコア × 0.25
-- RRF スコアに時間減衰を乗算して最終スコアとする
+- 新しさの係数は `0.8 + 0.2 * time_decay(days_old)`。30日前は0.90、60日前は0.85。
+- 全文検索とベクトル検索の順位をRRFで統合し、検索語の一致率とセッションの固定設定を加味する。
+- 検索範囲、再構築、バックアップ、削除は README を参照。
 
 #### 検索フロー
 
 ```
 クエリ入力
-  → ウォームサーチサーバー（Unix ドメインソケット）への接続を試みる
-      成功: サーバー側で hybrid_search を実行し結果を JSON で返す（サブ秒）
-      失敗（watcher 未起動等）: インプロセス検索にフォールバック（~7.5 秒）
-  インプロセス検索:
-    → キーワード検索（FTS5）→ 結果リスト A
-    → ベクトル検索（sqlite-vec、query: prefix 付き）→ 結果リスト B
-    → RRF で A と B を統合
-    → 時間減衰を適用
-    → 上位 N 件を返却
+  → CLI と MCP が search.lookup を呼ぶ
+  → 既定はローカルの全文検索
+  → --vector または use_vector=true の場合は watcher にハイブリッド検索を依頼
+  → モデル使用中、接続失敗、タイムアウト時は全文検索
+  → 時間減衰を適用して上位 N 件を返す
 ```
 
-#### ウォームサーチ機構
-
-`watch-all`（または各 `watch-*` コマンド）は起動時に `search_server.start_search_server()` を呼び出し、Unix ドメインソケットでリクエストを受け付けるデーモンスレッドを起動する。ソケットパスは `KASANE_SEARCH_SOCKET` 環境変数で上書き可能。未設定時の default は `<DB ファイルのディレクトリ>/kasane-search.sock`。`search` コマンドはまずこのソケットへの接続を試み、成功すれば watcher プロセス上でモデルが温まった状態で検索が実行される。失敗した場合は透過的にインプロセス検索へフォールバックする。
+ソケットの設定と取り込みの上限は README の「検索と取り込み」を参照。
 
 ## 記録の自動化
 
@@ -391,14 +384,14 @@ watch-all の settle window（120 秒）内にモデルダウンロード + ベ�
 ## パフォーマンス目標
 
 - 検索レスポンス（ウォームパス）: 100ms 以下（watcher 常駐中、ソケット経由）
-- 検索レスポンス（コールドパス）: ~7.5 秒（モデルロード込み、watcher 未起動時）
+- 全文検索の応答は watcher 未起動時も 200ms 以下を目指す
 - 保存処理: セッション終了から 30 秒以内に完了（モデルは warmup で事前ダウンロード済み前提）
 - メモリ使用: Ruri v3 モデルロード込みで 2GB 以下
 
 ## 注意事項
 
 - memory.db は個人データを含むため、絶対に git に commit しない
-- 監査スクリプトの既定の DB は repo 外の `../data/memory.db`
+- 監査スクリプトもCLIと同じDB設定を参照する
 - OpenAI Embeddings API 等の外部 API は使わない（コスト + プライバシー）
 - LLM による要約は行わない（重要な文脈が消えるリスクを避ける）
 - 何を残して何を捨てるかの判断は、保存時ではなく検索時に行う

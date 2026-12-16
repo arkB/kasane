@@ -1,0 +1,9 @@
+[Unit]
+Description=Verify kasane storage and save a daily snapshot
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/dev/kasane
+UMask=0077
+ExecStart=%h/dev/kasane/.venv/bin/kasane doctor
+ExecStart=%h/dev/kasane/.venv/bin/kasane backup --daily

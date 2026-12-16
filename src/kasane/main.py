@@ -3,12 +3,12 @@ import logging
 import sys
 import time
 from collections.abc import Callable
-from datetime import datetime
 from pathlib import Path
 
 from . import chunker
 from . import embedder
 from . import search
+from . import maintenance
 from . import search_server
 from . import storage
 
@@ -50,29 +50,8 @@ def _save_chunks(chunks: list[storage.MemoryChunk]) -> bool:
         logger.warning("No chunks to save.")
         return False
     session_id = chunks[0].session_id
-    incoming_mtime_raw = chunks[0].metadata.get("transcript_mtime")
-    incoming_mtime = (
-        float(incoming_mtime_raw) if incoming_mtime_raw is not None else None
-    )
-    existing = storage.get_session_import_info(session_id)
-    if existing is not None:
-        is_newer = (
-            incoming_mtime is not None
-            and (
-                existing.transcript_mtime is None
-                or incoming_mtime > existing.transcript_mtime
-            )
-        )
-        has_more_chunks = len(chunks) > existing.chunk_count
-        if not is_newer and not has_more_chunks:
-            logger.info(f"Session {session_id} already exists. Skipping.")
-            return False
-        logger.info(f"Replacing stored session {session_id} with a newer transcript.")
-        storage.delete_session(session_id)
-    embeddings = embedder.encode([c.chunk_text for c in chunks], prefix="passage")
-    if isinstance(embeddings[0], float):
-        embeddings = [embeddings]
-    storage.insert_chunks(chunks, embeddings)
+    if not storage.sync_session(chunks, embedder.encode):
+        return False
     logger.info(f"Saved {len(chunks)} chunks for session {session_id}.")
     return True
 
@@ -81,7 +60,9 @@ def _is_session_current(session_id: str, incoming_mtime: float | None) -> bool:
     if incoming_mtime is None:
         return False
     existing = storage.get_session_import_info(session_id)
-    if existing is None or existing.transcript_mtime is None:
+    if existing is None:
+        return storage.get_import_state("forgotten:" + session_id) == "1"
+    if existing.transcript_mtime is None:
         return False
     return existing.transcript_mtime >= incoming_mtime
 
@@ -97,24 +78,19 @@ def cmd_save(args: argparse.Namespace) -> None:
 def cmd_search(args: argparse.Namespace) -> None:
     query = args.query
     top_k = args.top_k if hasattr(args, "top_k") else 5
-    use_vector = not getattr(args, "no_vector", False)
-    warm_results = search_server.request_search(query, top_k=top_k, use_vector=use_vector)
-    if warm_results is not None:
-        results = [
-            storage.MemoryResult(
-                **{**row, "created_at": datetime.fromisoformat(row["created_at"])}
-            )
-            for row in warm_results
-        ]
-        print(search.format_results(query, results))
-        return
-    storage.init_db()
-    results = search.hybrid_search(query, top_k=top_k, use_vector=use_vector)
+    results = search.lookup(
+        query,
+        top_k,
+        use_vector=args.vector,
+        source=args.source,
+        project=args.project,
+        since=args.since,
+    )
     print(search.format_results(query, results))
 
 
 def cmd_stats(args: argparse.Namespace) -> None:
-    storage.init_db()
+    storage.ensure_readable()
     print(storage.format_stats(storage.get_stats()))
 
 
@@ -142,7 +118,7 @@ def _iter_opencode_sessions(
 ) -> list[tuple[str, int]]:
     import sqlite3
 
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
     cursor = conn.cursor()
     query = """
         SELECT id, time_updated
@@ -245,44 +221,22 @@ def _import_claude_sessions(
     limit: int | None = None,
     min_mtime: float | None = None,
 ) -> tuple[int, int, float | None]:
-    storage.init_db()
-    files = _iter_claude_session_files(projects_dir, min_mtime=min_mtime)
-    if limit is not None:
-        files = files[-limit:]
-    imported = 0
-    skipped = 0
-    max_mtime = None
-    now = time.time()
-    for file_path in files:
-        file_mtime = file_path.stat().st_mtime
-        if max_mtime is None or file_mtime > max_mtime:
-            max_mtime = file_mtime
-        if not _is_settled(file_mtime, now=now):
-            skipped += 1
-            continue
-        session_id, _ = chunker._extract_claude_session_info(file_path)
-        if _is_session_current(session_id, file_mtime):
-            skipped += 1
-            continue
-        chunks, _ = chunker.parse_transcript(file_path)
-        if _save_chunks(chunks):
-            imported += 1
-        else:
-            skipped += 1
-    return imported, skipped, max_mtime
+    return _import_files(
+        projects_dir,
+        limit,
+        min_mtime,
+        _iter_claude_session_files,
+        chunker._extract_claude_session_info,
+        chunker.parse_transcript,
+    )
 
 
 def _run_claude_watch_cycle(
     projects_dir: Path, limit: int | None, state_key: str
 ) -> tuple[int, int]:
-    min_mtime = _load_watch_watermark(state_key)
-    imported, skipped, max_mtime = _import_claude_sessions(
-        projects_dir, limit=limit, min_mtime=min_mtime
+    return _run_watch_cycle(
+        projects_dir, limit, state_key, _import_claude_sessions, "Claude"
     )
-    if max_mtime is not None:
-        storage.set_import_state(state_key, str(max_mtime))
-    logger.info(f"Claude import cycle complete. imported={imported} skipped={skipped}")
-    return imported, skipped
 
 
 def cmd_import_claude(args: argparse.Namespace) -> None:
@@ -296,18 +250,25 @@ def cmd_import_claude(args: argparse.Namespace) -> None:
     print(f"Skipped Claude Code sessions: {skipped}")
 
 
+def _start_warm_search() -> None:
+    try:
+        embedder.configure_watcher()
+    except Exception as e:
+        logger.warning(f"Embedding worker configuration failed: {e}")
+    try:
+        search_server.start_search_server()
+    except Exception as e:
+        logger.warning(f"Search server warm start failed: {e}")
+
+
+@storage.watcher_database()
 def cmd_watch_claude(args: argparse.Namespace) -> None:
     projects_dir = Path(args.dir).expanduser()
     if not projects_dir.exists():
         raise FileNotFoundError(
             f"Claude Code projects directory not found: {projects_dir}"
         )
-    storage.init_db()
-    try:
-        search_server.start_search_server()
-        embedder.get_model()
-    except Exception as e:
-        logger.warning(f"Search server warm start failed: {e}")
+    _start_warm_search()
     state_key = _seed_claude_watch_state(projects_dir)
     logger.info(f"Watching Claude Code sessions under {projects_dir}")
     while True:
@@ -320,31 +281,113 @@ def _import_codex_sessions(
     limit: int | None = None,
     min_mtime: float | None = None,
 ) -> tuple[int, int, float | None]:
-    storage.init_db()
-    files = _iter_codex_session_files(sessions_dir, min_mtime=min_mtime)
-    if limit is not None:
+    return _import_files(
+        sessions_dir,
+        limit,
+        min_mtime,
+        _iter_codex_session_files,
+        chunker._extract_codex_session_info,
+        chunker.parse_codex_transcript,
+    )
+
+
+MAX_IMPORT_ATTEMPTS = 3
+
+
+def _failure_state_key(kind: str, key: str) -> str:
+    return f"failed:{kind}:{key}"
+
+
+def _has_given_up(kind: str, key: str, stamp: float) -> bool:
+    """同じ版の入力が上限回数まで失敗済みなら True を返す。"""
+    state = storage.get_import_state(_failure_state_key(kind, key))
+    if state is None:
+        return False
+    failed_stamp, _, count = state.rpartition(":")
+    return failed_stamp == repr(stamp) and int(count) >= MAX_IMPORT_ATTEMPTS
+
+
+def _record_failure(kind: str, key: str, stamp: float) -> bool:
+    """失敗回数を記録し、再試行を諦めるべきなら True を返す。
+
+    入力の更新時刻が変われば回数はリセットされ、再び取り込みを試みる。
+    """
+    state_key = _failure_state_key(kind, key)
+    state = storage.get_import_state(state_key)
+    count = 0
+    if state is not None:
+        failed_stamp, _, previous = state.rpartition(":")
+        if failed_stamp == repr(stamp):
+            count = int(previous)
+    count += 1
+    storage.set_import_state(state_key, f"{stamp!r}:{count}")
+    return count >= MAX_IMPORT_ATTEMPTS
+
+
+def _resolve_cursor(done: list[float], oldest_failed: float | None) -> float | None:
+    """再試行が必要な最古の入力より手前までカーソルを進める。"""
+    if oldest_failed is not None:
+        done = [stamp for stamp in done if stamp < oldest_failed]
+    return max(done, default=None)
+
+
+def _import_files(directory, limit, min_mtime, list_files, extract, parse):
+    if min_mtime is None:
+        storage.init_db()
+    files = list_files(directory, min_mtime=min_mtime)
+    if min_mtime is None and limit is not None:
         files = files[-limit:]
-    imported = 0
-    skipped = 0
-    max_mtime = None
+    imported = skipped = 0
+    done: list[float] = []
+    oldest_failed: float | None = None
     now = time.time()
-    for file_path in files:
-        file_mtime = file_path.stat().st_mtime
-        if max_mtime is None or file_mtime > max_mtime:
-            max_mtime = file_mtime
-        if not _is_settled(file_mtime, now=now):
+    for path in files:
+        if limit is not None and imported >= limit:
+            break
+        mtime = None
+        try:
+            mtime = path.stat().st_mtime
+            if not _is_settled(mtime, now=now):
+                skipped += 1
+                continue
+            if min_mtime is not None and _has_given_up("file", str(path), mtime):
+                skipped += 1
+                done.append(mtime)
+                continue
+            session_id, _ = extract(path)
+            if _is_session_current(session_id, mtime):
+                skipped += 1
+            else:
+                chunks, _ = parse(path)
+                if path.stat().st_mtime != mtime:
+                    # A growing transcript will be revisited after it settles.
+                    skipped += 1
+                    continue
+                if _save_chunks(chunks):
+                    imported += 1
+                else:
+                    skipped += 1
+            done.append(mtime)
+        except Exception:
+            if min_mtime is None:
+                raise
             skipped += 1
-            continue
-        session_id, _ = chunker._extract_codex_session_info(file_path)
-        if _is_session_current(session_id, file_mtime):
-            skipped += 1
-            continue
-        chunks, _ = chunker.parse_codex_transcript(file_path)
-        if _save_chunks(chunks):
-            imported += 1
-        else:
-            skipped += 1
-    return imported, skipped, max_mtime
+            if mtime is None:
+                logger.exception("Skipping unreadable session file: %s", path)
+                continue
+            if _record_failure("file", str(path), mtime):
+                logger.exception(
+                    "Giving up on session after %d attempts until it changes: %s",
+                    MAX_IMPORT_ATTEMPTS,
+                    path,
+                )
+                done.append(mtime)
+            else:
+                logger.exception("Retrying failed session on next cycle: %s", path)
+                oldest_failed = (
+                    mtime if oldest_failed is None else min(oldest_failed, mtime)
+                )
+    return imported, skipped, _resolve_cursor(done, oldest_failed)
 
 
 def _import_opencode_sessions(
@@ -352,29 +395,59 @@ def _import_opencode_sessions(
     limit: int | None = None,
     min_updated_ms: int | None = None,
 ) -> tuple[int, int, int | None]:
-    storage.init_db()
+    if min_updated_ms is None:
+        storage.init_db()
     sessions = _iter_opencode_sessions(db_path, min_updated_ms=min_updated_ms)
-    if limit is not None:
+    if min_updated_ms is None and limit is not None:
         sessions = sessions[-limit:]
     imported = 0
     skipped = 0
-    max_updated_ms = None
+    done: list[float] = []
+    oldest_failed: float | None = None
     now = time.time()
     for session_id, updated_ms in sessions:
-        if max_updated_ms is None or updated_ms > max_updated_ms:
-            max_updated_ms = updated_ms
-        if not _is_settled(updated_ms / 1000, now=now):
+        if limit is not None and imported >= limit:
+            break
+        try:
+            if not _is_settled(updated_ms / 1000, now=now):
+                skipped += 1
+                continue
+            if min_updated_ms is not None and _has_given_up(
+                "opencode", session_id, updated_ms
+            ):
+                skipped += 1
+                done.append(updated_ms)
+                continue
+            if _is_session_current(session_id, updated_ms / 1000):
+                skipped += 1
+            else:
+                chunks, _ = chunker.parse_opencode_session(db_path, session_id)
+                if _save_chunks(chunks):
+                    imported += 1
+                else:
+                    skipped += 1
+            done.append(updated_ms)
+        except Exception:
+            if min_updated_ms is None:
+                raise
             skipped += 1
-            continue
-        if _is_session_current(session_id, updated_ms / 1000):
-            skipped += 1
-            continue
-        chunks, _ = chunker.parse_opencode_session(db_path, session_id)
-        if _save_chunks(chunks):
-            imported += 1
-        else:
-            skipped += 1
-    return imported, skipped, max_updated_ms
+            if _record_failure("opencode", session_id, updated_ms):
+                logger.exception(
+                    "Giving up on session after %d attempts until it changes: %s",
+                    MAX_IMPORT_ATTEMPTS,
+                    session_id,
+                )
+                done.append(updated_ms)
+            else:
+                logger.exception(
+                    "Retrying failed session on next cycle: %s", session_id
+                )
+                oldest_failed = (
+                    updated_ms
+                    if oldest_failed is None
+                    else min(oldest_failed, updated_ms)
+                )
+    return imported, skipped, _resolve_cursor(done, oldest_failed)
 
 
 def _run_watch_cycle(
@@ -386,11 +459,19 @@ def _run_watch_cycle(
     timestamp_scale: int = 1,
 ) -> tuple[int, int]:
     watermark = _load_watch_watermark(state_key)
-    minimum = None if watermark is None else watermark * timestamp_scale
-    imported, skipped, latest = importer(source_path, limit, minimum)
+    minimum = (watermark or 0) * timestamp_scale
+    try:
+        imported, skipped, latest = importer(source_path, limit, minimum)
+    except Exception:
+        logger.exception("%s source unavailable, retrying next cycle", source_name)
+        return 0, 0
     if latest is not None:
-        storage.set_import_state(state_key, str(latest / timestamp_scale))
-    logger.info(f"{source_name} import cycle complete. imported={imported} skipped={skipped}")
+        previous = storage.get_import_state(state_key)
+        if previous is None or latest / timestamp_scale > float(previous):
+            storage.set_import_state(state_key, str(latest / timestamp_scale))
+    logger.info(
+        f"{source_name} import cycle complete. imported={imported} skipped={skipped}"
+    )
     return imported, skipped
 
 
@@ -403,22 +484,20 @@ def cmd_import_codex(args: argparse.Namespace) -> None:
     print(f"Skipped Codex sessions: {skipped}")
 
 
+@storage.watcher_database()
 def cmd_watch_codex(args: argparse.Namespace) -> None:
     sessions_dir = Path(args.dir).expanduser()
     if not sessions_dir.exists():
         raise FileNotFoundError(f"Codex sessions directory not found: {sessions_dir}")
-    storage.init_db()
-    try:
-        search_server.start_search_server()
-        embedder.get_model()
-    except Exception as e:
-        logger.warning(f"Search server warm start failed: {e}")
+    _start_warm_search()
     state_key = _seed_watch_state(
         "watch-codex", sessions_dir, _get_latest_codex_mtime(sessions_dir), "Codex"
     )
     logger.info(f"Watching Codex sessions under {sessions_dir}")
     while True:
-        _run_watch_cycle(sessions_dir, args.limit, state_key, _import_codex_sessions, "Codex")
+        _run_watch_cycle(
+            sessions_dir, args.limit, state_key, _import_codex_sessions, "Codex"
+        )
         time.sleep(args.interval)
 
 
@@ -431,68 +510,75 @@ def cmd_import_opencode(args: argparse.Namespace) -> None:
     print(f"Skipped OpenCode sessions: {skipped}")
 
 
+@storage.watcher_database()
 def cmd_watch_opencode(args: argparse.Namespace) -> None:
     db_path = Path(args.db).expanduser()
     if not db_path.exists():
         raise FileNotFoundError(f"OpenCode database not found: {db_path}")
-    storage.init_db()
-    try:
-        search_server.start_search_server()
-        embedder.get_model()
-    except Exception as e:
-        logger.warning(f"Search server warm start failed: {e}")
+    _start_warm_search()
     latest = _get_latest_opencode_updated_ms(db_path)
     state_key = _seed_watch_state(
         "watch-opencode", db_path, None if latest is None else latest / 1000, "OpenCode"
     )
     logger.info(f"Watching OpenCode database at {db_path}")
     while True:
-        _run_watch_cycle(db_path, args.limit, state_key, _import_opencode_sessions, "OpenCode", 1000)
+        _run_watch_cycle(
+            db_path, args.limit, state_key, _import_opencode_sessions, "OpenCode", 1000
+        )
         time.sleep(args.interval)
 
 
+@storage.watcher_database()
 def cmd_watch_all(args: argparse.Namespace) -> None:
     sessions_dir = Path(args.codex_dir).expanduser()
     db_path = Path(args.opencode_db).expanduser()
     claude_dir = Path(args.claude_dir).expanduser()
-    if not sessions_dir.exists():
-        raise FileNotFoundError(f"Codex sessions directory not found: {sessions_dir}")
-    if not db_path.exists():
-        raise FileNotFoundError(f"OpenCode database not found: {db_path}")
-    if not claude_dir.exists():
-        raise FileNotFoundError(
-            f"Claude Code projects directory not found: {claude_dir}"
-        )
-    storage.init_db()
-    try:
-        search_server.start_search_server()
-        embedder.get_model()
-    except Exception as e:
-        logger.warning(f"Search server warm start failed: {e}")
-    claude_state_key = _seed_claude_watch_state(claude_dir)
-    codex_state_key = _seed_watch_state(
-        "watch-codex", sessions_dir, _get_latest_codex_mtime(sessions_dir), "Codex"
-    )
-    latest = _get_latest_opencode_updated_ms(db_path)
-    opencode_state_key = _seed_watch_state(
-        "watch-opencode", db_path, None if latest is None else latest / 1000, "OpenCode"
-    )
-    logger.info(
-        f"Watching Claude Code sessions under {claude_dir}, "
-        f"Codex sessions under {sessions_dir}, "
-        f"and OpenCode database at {db_path}"
-    )
+    if not any(path.exists() for path in (sessions_dir, db_path, claude_dir)):
+        raise FileNotFoundError("No watch sources are available")
+    _start_warm_search()
+    sources = [
+        (
+            "Claude",
+            claude_dir,
+            args.claude_limit,
+            _import_claude_sessions,
+            _get_latest_claude_mtime,
+            1,
+        ),
+        (
+            "Codex",
+            sessions_dir,
+            args.codex_limit,
+            _import_codex_sessions,
+            _get_latest_codex_mtime,
+            1,
+        ),
+        (
+            "OpenCode",
+            db_path,
+            args.opencode_limit,
+            _import_opencode_sessions,
+            _get_latest_opencode_updated_ms,
+            1000,
+        ),
+    ]
+    keys = {}
     while True:
-        _run_claude_watch_cycle(
-            claude_dir, limit=args.claude_limit, state_key=claude_state_key
-        )
-        _run_watch_cycle(
-            sessions_dir, args.codex_limit, codex_state_key, _import_codex_sessions, "Codex"
-        )
-        _run_watch_cycle(
-            db_path, args.opencode_limit, opencode_state_key,
-            _import_opencode_sessions, "OpenCode", 1000
-        )
+        for name, path, limit, importer, latest_time, scale in sources:
+            if not path.exists():
+                continue
+            try:
+                if name not in keys:
+                    latest = latest_time(path)
+                    keys[name] = _seed_watch_state(
+                        "watch-" + name.lower(),
+                        path,
+                        None if latest is None else latest / scale,
+                        name,
+                    )
+                _run_watch_cycle(path, limit, keys[name], importer, name, scale)
+            except Exception:
+                logger.exception("Cannot watch %s, retrying next cycle", name)
         time.sleep(args.interval)
 
 
@@ -501,6 +587,7 @@ def main() -> None:
         description="kasane - Claude Code 長期記憶システム"
     )
     subparsers = parser.add_subparsers(dest="command", help="Commands")
+    maintenance.register(subparsers)
     warmup_parser = subparsers.add_parser(
         "warmup", help="Download and cache the embedding model"
     )
@@ -515,11 +602,22 @@ def main() -> None:
     search_parser.add_argument(
         "--top-k", type=int, default=5, help="Number of results (default: 5)"
     )
-    search_parser.add_argument(
+    vector_options = search_parser.add_mutually_exclusive_group()
+    vector_options.add_argument(
+        "--vector", action="store_true", help="Try hybrid search via the watcher"
+    )
+    vector_options.add_argument(
         "--no-vector",
-        action="store_true",
+        action="store_false",
+        dest="vector",
+        default=False,
         help="Skip embedding model and vector search",
     )
+    search_parser.add_argument("--source", choices=["codex", "claude", "opencode"])
+    search_parser.add_argument(
+        "--project", help="Project name or full working directory"
+    )
+    search_parser.add_argument("--since", help="ISO date or relative period, e.g. 90d")
     search_parser.set_defaults(func=cmd_search)
     stats_parser = subparsers.add_parser("stats", help="Show memory statistics")
     stats_parser.set_defaults(func=cmd_stats)
@@ -558,7 +656,7 @@ def main() -> None:
         "--limit",
         type=int,
         default=20,
-        help="Only inspect the most recent N session files per polling cycle",
+        help="Import up to N settled sessions per polling cycle, oldest first",
     )
     watch_claude_parser.set_defaults(func=cmd_watch_claude)
     import_codex_parser = subparsers.add_parser(
@@ -594,7 +692,7 @@ def main() -> None:
         "--limit",
         type=int,
         default=20,
-        help="Only inspect the most recent N session files per polling cycle",
+        help="Import up to N settled sessions per polling cycle, oldest first",
     )
     watch_codex_parser.set_defaults(func=cmd_watch_codex)
     import_opencode_parser = subparsers.add_parser(
@@ -630,7 +728,7 @@ def main() -> None:
         "--limit",
         type=int,
         default=100,
-        help="Only inspect the most recent N sessions per polling cycle",
+        help="Import up to N settled sessions per polling cycle, oldest first",
     )
     watch_opencode_parser.set_defaults(func=cmd_watch_opencode)
     watch_all_parser = subparsers.add_parser(
@@ -662,19 +760,19 @@ def main() -> None:
         "--claude-limit",
         type=int,
         default=100,
-        help="Only inspect the most recent N Claude Code session files per polling cycle",
+        help="Import up to N settled sessions per polling cycle, oldest first",
     )
     watch_all_parser.add_argument(
         "--codex-limit",
         type=int,
         default=100,
-        help="Only inspect the most recent N Codex session files per polling cycle",
+        help="Import up to N settled sessions per polling cycle, oldest first",
     )
     watch_all_parser.add_argument(
         "--opencode-limit",
         type=int,
         default=100,
-        help="Only inspect the most recent N OpenCode sessions per polling cycle",
+        help="Import up to N settled sessions per polling cycle, oldest first",
     )
     watch_all_parser.set_defaults(func=cmd_watch_all)
     args = parser.parse_args(_normalize_cli_argv(sys.argv)[1:])

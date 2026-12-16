@@ -67,13 +67,14 @@ def create_db_with_rows(path, rows):
     conn.close()
 
 
-def test_default_db_path_uses_repo_parent(monkeypatch):
-    monkeypatch.delenv("KASANE_DB_PATH", raising=False)
+def test_default_db_path_matches_cli(monkeypatch, tmp_path):
+    from kasane import storage
 
-    expected = SCRIPT_PATH.resolve().parents[2] / "data" / "memory.db"
-
-    assert audit_memory_quality.default_db_path() == expected
+    expected = tmp_path / "custom.db"
+    storage.DB_CONFIG.write_text(str(expected))
     assert audit_memory_quality.resolve_db_path(None) == expected
+    monkeypatch.setenv("KASANE_DB_PATH", str(tmp_path / "env.db"))
+    assert audit_memory_quality.resolve_db_path(None) == storage._resolve_db_path()
 
 
 def test_audit_counts_markers_source_kind_and_classification(tmp_path):

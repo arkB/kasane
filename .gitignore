@@ -4,3 +4,7 @@ __pycache__/
 *.egg-info/
 *.pyc
 .pytest_cache/
+/data/memory.db-*
+/data/*.sock
+/data/backups/
+/data/*.bak

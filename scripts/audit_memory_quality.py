@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import argparse
 import json
-import os
 import sqlite3
 import sys
 from collections import Counter
@@ -51,18 +50,16 @@ class Hit:
     classification: str
 
 
-def default_db_path() -> Path:
-    repo_root = Path(__file__).resolve().parents[1]
-    return repo_root.parent / "data" / "memory.db"
-
-
 def resolve_db_path(cli_db_path: str | None) -> Path:
     if cli_db_path:
         return Path(cli_db_path).expanduser()
-    env_db_path = os.environ.get("KASANE_DB_PATH")
-    if env_db_path:
-        return Path(env_db_path).expanduser()
-    return default_db_path()
+    # Also support running this standalone from a checkout without installing it.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    try:
+        from kasane.storage import _resolve_db_path
+        return _resolve_db_path()
+    finally:
+        sys.path.pop(0)
 
 
 def source_kind(transcript_path: str) -> str:
