@@ -353,3 +353,57 @@ def test_mcp_accepts_agy_source_filter(db):
     text = response["result"]["content"][0]["text"]
     assert "agy 記憶テスト" in text
     assert "codex 記憶テスト" not in text
+
+
+def test_mcp_get_memory_context_returns_neighbors_and_validates(db):
+    insert("s1", "first chunk")
+    insert("s1", "second chunk")
+    insert("s1", "third chunk")
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "get_memory_context",
+                "arguments": {"id": 2, "before": 1, "after": 1},
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "get_memory_context",
+                "arguments": {"id": 2, "before": None, "after": None},
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "get_memory_context",
+                "arguments": {"id": 0},
+            },
+        },
+    ]
+    result = subprocess.run(
+        [sys.executable, "-m", "kasane.mcp_server"],
+        input="".join(json.dumps(r) + "\n" for r in requests),
+        text=True,
+        capture_output=True,
+        timeout=5,
+        check=True,
+        env=dict(os.environ, KASANE_DB_PATH=str(db)),
+    )
+    responses = [json.loads(line) for line in result.stdout.splitlines()]
+    tool_names = [t["name"] for t in responses[0]["result"]["tools"]]
+    assert "get_memory_context" in tool_names
+    ctx_text = responses[1]["result"]["content"][0]["text"]
+    assert "[1] first chunk" in ctx_text
+    assert "[2] second chunk" in ctx_text
+    assert "[3] third chunk" in ctx_text
+    assert "[2] second chunk" in responses[2]["result"]["content"][0]["text"]
+    assert responses[3]["error"]["code"] == -32602

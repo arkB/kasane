@@ -2,6 +2,7 @@ import json
 import sys
 from typing import Any
 
+from kasane import maintenance
 from kasane import search
 from kasane import storage
 
@@ -36,6 +37,36 @@ SEARCH_TOOL = {
             },
         },
         "required": ["query"],
+    },
+}
+
+CONTEXT_TOOL = {
+    "name": "get_memory_context",
+    "description": "Read neighboring conversation chunks before and after a memory id returned by search_memories.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "id": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Memory chunk id returned by search_memories.",
+            },
+            "before": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 20,
+                "default": 2,
+                "description": "Number of preceding chunks to include.",
+            },
+            "after": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 20,
+                "default": 2,
+                "description": "Number of following chunks to include.",
+            },
+        },
+        "required": ["id"],
     },
 }
 
@@ -80,6 +111,12 @@ def _format_search_results(
     return search.format_results(
         query, search.lookup(query, top_k, use_vector=use_vector, **filters)
     )
+
+
+def _format_context(memory_id: int, before: int = 2, after: int = 2) -> str:
+    storage.ensure_readable()
+    rows = maintenance.context(memory_id, before, after)
+    return "\n---\n".join(f"[{row.id}] {row.chunk_text}" for row in rows)
 
 
 def _format_stats() -> str:
@@ -138,6 +175,25 @@ def _handle_tools_call(message_id: Any, params: dict[str, Any]) -> dict[str, Any
         ):
             return _error_response(message_id, -32602, "Invalid source")
         text = _format_search_results(query.strip(), top_k, use_vector, **filters)
+    elif name == "get_memory_context":
+        memory_id = arguments.get("id")
+        if type(memory_id) is not int or memory_id < 1:
+            return _error_response(message_id, -32602, "id must be a positive integer")
+        before = arguments.get("before")
+        after = arguments.get("after")
+        if before is None:
+            before = 2
+        if after is None:
+            after = 2
+        if type(before) is not int or not 0 <= before <= 20:
+            return _error_response(
+                message_id, -32602, "before must be an integer between 0 and 20"
+            )
+        if type(after) is not int or not 0 <= after <= 20:
+            return _error_response(
+                message_id, -32602, "after must be an integer between 0 and 20"
+            )
+        text = _format_context(memory_id, before, after)
     elif name == "memory_stats":
         text = _format_stats()
     else:
@@ -165,7 +221,7 @@ def _handle_request(message: dict[str, Any]) -> dict[str, Any] | None:
         return {
             "jsonrpc": "2.0",
             "id": message_id,
-            "result": {"tools": [SEARCH_TOOL, STATS_TOOL]},
+            "result": {"tools": [SEARCH_TOOL, CONTEXT_TOOL, STATS_TOOL]},
         }
     if method == "tools/call":
         try:

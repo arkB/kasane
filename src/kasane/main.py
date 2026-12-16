@@ -8,9 +8,11 @@ from pathlib import Path
 
 from . import chunker
 from . import embedder
+from . import hook
 from . import search
 from . import maintenance
 from . import search_server
+from . import setup_cmd
 from . import storage
 
 logging.basicConfig(
@@ -686,6 +688,8 @@ def main() -> None:
     )
     subparsers = parser.add_subparsers(dest="command", help="Commands")
     maintenance.register(subparsers)
+    setup_cmd.register(subparsers)
+    hook.register(subparsers)
     warmup_parser = subparsers.add_parser(
         "warmup", help="Download and cache the embedding model"
     )

@@ -1,6 +1,6 @@
-# kasane — Claude Code / Codex / OpenCode 向け長期記憶システム
+# kasane — Claude Code / Codex / OpenCode / agy 向け長期記憶システム
 
-Claude Code / Codex / OpenCode のセッション間で会話の記憶を永続化するシステム。
+Claude Code / Codex / OpenCode / agy のセッション間で会話の記憶を永続化するシステム。
 
 ## Quick Start
 
@@ -8,9 +8,11 @@ Claude Code / Codex / OpenCode のセッション間で会話の記憶を永続�
 # 依存パッケージをインストール
 uv sync
 
-# 埋め込みモデルを事前ダウンロード
-# 初回はモデル取得や初期化に時間とディスク容量がかかる
-uv run kasane warmup
+# 初回セットアップ（モデルDL・DB初期化・systemd 常駐化・MCP 設定出力を一括実行）
+uv run kasane setup
+
+# 既存履歴もまとめて取り込む場合
+uv run kasane setup --import-history
 
 # 保存済みメモリの状態を確認
 uv run kasane stats
@@ -18,6 +20,8 @@ uv run kasane stats
 # 過去の会話を検索
 uv run kasane search --query "Tailscale 設定"
 ```
+
+`kasane setup` は現在の仮想環境パスを使って systemd ユーザーユニットを自動生成・有効化し、各エージェントに貼り付ける MCP 設定 JSON と指示文スニペットを出力します（`--dry-run` / `--no-systemd` / `--skip-warmup` も指定可能）。
 
 ## 使い方
 
@@ -144,9 +148,10 @@ kasane context 123 --before 2 --after 3
 
 - 検索結果の `id` はチャンクの番号。`context` は同じセッション内の前後を保存順に表示する。
 - `--project` は記録された作業ディレクトリの末尾名か絶対パスと一致するものを選ぶ。古い記憶で作業ディレクトリが不明な場合は対象外になる。
-- `--source` は `claude`、`codex`、`opencode` のいずれか。`--since` はセッションの作成日時を基準にする。
+- `--source` は `claude`、`codex`、`opencode`、`agy` のいずれか。`--since` はセッションの作成日時を基準にする。
 - 空白区切りの複数語はどれかに一致したものから、一致語の多い候補を優先する。1〜2文字の語は本文も走査する。本文が完全に同じ候補は1件だけ表示する。
-- MCP は `uv run python -m kasane.mcp_server` で起動する。標準入出力で1行ごとにJSON-RPCを送受信する。`search_memories` にも `project`、`source`、`since` を渡せる。
+- MCP は `uv run python -m kasane.mcp_server` で起動する。標準入出力で1行ごとにJSON-RPCを送受信する。`search_memories`（`project`、`source`、`since` 対応）・`get_memory_context`（前後チャンク取得）・`memory_stats` を提供する。
+- Claude Code の `UserPromptSubmit` hook に `kasane hook-context` を登録すると、プロンプト送信時に軽量 FTS 検索で関連記憶を自動注入できる（`kasane setup` で設定 JSON を出力）。
 
 ### セッションの管理
 
