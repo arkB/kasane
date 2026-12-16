@@ -19,9 +19,34 @@ MAX_CHUNK_CHARS = 2000
 
 def parse_transcript(file_path: str | Path) -> tuple[list[MemoryChunk], datetime]:
     file_path = Path(file_path)
-    session_id, created_at = _extract_claude_session_info(file_path)
+    session_id = _generate_session_id(file_path.name)
     transcript_mtime = os.path.getmtime(file_path)
-    messages = _load_messages(file_path)
+    created_at: datetime | None = None
+    cwd = ""
+    messages: list[dict[str, str]] = []
+    with open(file_path, "r", encoding="utf-8") as f:
+        for line_num, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as e:
+                logger.warning(f"Invalid JSON at line {line_num}: {e}")
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if created_at is None:
+                ts = obj.get("timestamp")
+                if isinstance(ts, str):
+                    created_at = _parse_iso8601(ts)
+            if not cwd and obj.get("cwd"):
+                cwd = str(obj["cwd"])
+            message = _extract_claude_message(obj)
+            if message is not None:
+                messages.append(message)
+    if created_at is None:
+        created_at = _extract_created_at(file_path)
     pairs = _create_qa_pairs(messages)
     chunks = _split_into_chunks(
         pairs,
@@ -31,16 +56,50 @@ def parse_transcript(file_path: str | Path) -> tuple[list[MemoryChunk], datetime
         transcript_mtime=transcript_mtime,
         source="claude",
     )
-    _annotate(chunks, _project(file_path))
+    _annotate(chunks, cwd)
     logger.info(f"Parsed {len(chunks)} chunks from {file_path}")
     return chunks, created_at
 
 
 def parse_codex_transcript(file_path: str | Path) -> tuple[list[MemoryChunk], datetime]:
     file_path = Path(file_path)
-    session_id, created_at = _extract_codex_session_info(file_path)
     transcript_mtime = os.path.getmtime(file_path)
-    messages = _load_codex_messages(file_path)
+    session_id: str | None = None
+    created_at: datetime | None = None
+    saw_session_meta = False
+    cwd = ""
+    messages: list[dict[str, str]] = []
+    with open(file_path, "r", encoding="utf-8") as f:
+        for line_num, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as e:
+                logger.warning(f"Invalid JSON at line {line_num}: {e}")
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if not saw_session_meta and obj.get("type") == "session_meta":
+                saw_session_meta = True
+                payload = obj.get("payload", {})
+                if isinstance(payload, dict):
+                    sid = payload.get("id")
+                    timestamp = payload.get("timestamp")
+                    if sid and isinstance(timestamp, str):
+                        session_id = str(sid)
+                        created_at = _parse_iso8601(timestamp)
+            if not cwd:
+                meta = obj.get("payload") if obj.get("type") == "session_meta" else obj
+                if isinstance(meta, dict) and meta.get("cwd"):
+                    cwd = str(meta["cwd"])
+            message = _extract_codex_message(obj)
+            if message is not None:
+                messages.append(message)
+    if session_id is None or created_at is None:
+        session_id = _generate_session_id(file_path.name)
+        created_at = _extract_created_at(file_path)
     pairs = _create_qa_pairs(messages)
     chunks = _split_into_chunks(
         pairs,
@@ -50,7 +109,7 @@ def parse_codex_transcript(file_path: str | Path) -> tuple[list[MemoryChunk], da
         transcript_mtime=transcript_mtime,
         source="codex",
     )
-    _annotate(chunks, _project(file_path))
+    _annotate(chunks, cwd)
     logger.info(f"Parsed {len(chunks)} Codex chunks from {file_path}")
     return chunks, created_at
 
@@ -139,6 +198,35 @@ def _extract_claude_session_info(file_path: Path) -> tuple[str, datetime]:
     return session_id, _extract_created_at(file_path)
 
 
+def _extract_claude_message(obj: dict[str, Any]) -> dict[str, str] | None:
+    if obj.get("isSidechain") is True or obj.get("isMeta") is True:
+        return None
+
+    obj_type = obj.get("type")
+    if obj_type in ("user", "assistant"):
+        message = obj.get("message")
+        if not isinstance(message, dict):
+            return None
+        role = message.get("role", "")
+        content = _join_claude_content_parts(message.get("content", ""))
+    elif "role" in obj:
+        role = obj.get("role", "")
+        content = obj.get("content", "")
+        if isinstance(content, list):
+            content_parts = []
+            for item in content:
+                if isinstance(item, dict) and "text" in item:
+                    content_parts.append(item["text"])
+                elif isinstance(item, str):
+                    content_parts.append(item)
+            content = "\n".join(content_parts)
+    else:
+        return None
+    if role and content:
+        return {"role": role, "content": str(content)}
+    return None
+
+
 def _load_messages(file_path: Path) -> list[dict[str, str]]:
     messages = []
     with open(file_path, "r", encoding="utf-8") as f:
@@ -151,31 +239,11 @@ def _load_messages(file_path: Path) -> list[dict[str, str]]:
             except json.JSONDecodeError as e:
                 logger.warning(f"Invalid JSON at line {line_num}: {e}")
                 continue
-            if obj.get("isSidechain") is True or obj.get("isMeta") is True:
+            if not isinstance(obj, dict):
                 continue
-
-            obj_type = obj.get("type")
-            if obj_type in ("user", "assistant"):
-                message = obj.get("message")
-                if not isinstance(message, dict):
-                    continue
-                role = message.get("role", "")
-                content = _join_claude_content_parts(message.get("content", ""))
-            elif "role" in obj:
-                role = obj.get("role", "")
-                content = obj.get("content", "")
-                if isinstance(content, list):
-                    content_parts = []
-                    for item in content:
-                        if isinstance(item, dict) and "text" in item:
-                            content_parts.append(item["text"])
-                        elif isinstance(item, str):
-                            content_parts.append(item)
-                    content = "\n".join(content_parts)
-            else:
-                continue
-            if role and content:
-                messages.append({"role": role, "content": str(content)})
+            message = _extract_claude_message(obj)
+            if message is not None:
+                messages.append(message)
     return messages
 
 
@@ -218,6 +286,34 @@ def _is_codex_meta_message(text: str) -> bool:
     return stripped.startswith("<codex_internal_context")
 
 
+def _extract_codex_message(obj: dict[str, Any]) -> dict[str, str] | None:
+    payload = obj.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("type") != "message":
+        return None
+    role = payload.get("role")
+    if role not in ("user", "assistant"):
+        return None
+    content = _join_content_parts(payload.get("content", []))
+    if role == "assistant" and payload.get("phase") == "commentary":
+        return None
+    if role == "user":
+        content = re.sub(
+            r"^\s*<(environment_context|codex_internal_context)\b[^>]*>.*?</\1>\s*",
+            "",
+            content,
+            flags=re.S,
+        )
+        if _is_codex_meta_message(content) or content.startswith(
+            "# AGENTS.md instructions for "
+        ):
+            return None
+    if content:
+        return {"role": str(role), "content": content}
+    return None
+
+
 def _load_codex_messages(file_path: Path) -> list[dict[str, str]]:
     messages = []
     with open(file_path, "r", encoding="utf-8") as f:
@@ -230,30 +326,11 @@ def _load_codex_messages(file_path: Path) -> list[dict[str, str]]:
             except json.JSONDecodeError as e:
                 logger.warning(f"Invalid JSON at line {line_num}: {e}")
                 continue
-            payload = obj.get("payload")
-            if not isinstance(payload, dict):
+            if not isinstance(obj, dict):
                 continue
-            if payload.get("type") != "message":
-                continue
-            role = payload.get("role")
-            if role not in ("user", "assistant"):
-                continue
-            content = _join_content_parts(payload.get("content", []))
-            if role == "assistant" and payload.get("phase") == "commentary":
-                continue
-            if role == "user":
-                content = re.sub(
-                    r"^\s*<(environment_context|codex_internal_context)\b[^>]*>.*?</\1>\s*",
-                    "",
-                    content,
-                    flags=re.S,
-                )
-                if _is_codex_meta_message(content) or content.startswith(
-                    "# AGENTS.md instructions for "
-                ):
-                    continue
-            if content:
-                messages.append({"role": str(role), "content": content})
+            message = _extract_codex_message(obj)
+            if message is not None:
+                messages.append(message)
     return messages
 
 
@@ -350,21 +427,6 @@ def _create_qa_pairs(messages: list[dict[str, str]]) -> list[dict[str, str]]:
                 pair["assistant"] + "\n\n" + message["content"]
             ).strip()
     return pairs
-
-
-def _project(file_path: Path) -> str:
-    with file_path.open(encoding="utf-8") as stream:
-        for line in stream:
-            try:
-                item = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(item, dict):
-                continue
-            meta = item.get("payload") if item.get("type") == "session_meta" else item
-            if isinstance(meta, dict) and meta.get("cwd"):
-                return str(meta["cwd"])
-    return ""
 
 
 def _annotate(chunks: list[MemoryChunk], directory: str) -> None:

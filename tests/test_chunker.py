@@ -393,3 +393,35 @@ def test_parse_opencode_session_integration(tmp_path):
     assert chunks[0].metadata["transcript_path"].startswith("opencode-db:")
     assert chunks[0].metadata["transcript_mtime"] == 1774541463.395
     assert created_at == datetime.fromtimestamp(1774540537313 / 1000, tz=timezone.utc)
+
+
+def test_parse_transcripts_read_jsonl_in_single_pass(tmp_path, monkeypatch):
+    import builtins
+
+    claude = tmp_path / "claude.jsonl"
+    claude.write_text(
+        '{"type":"user","cwd":"/tmp/app","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"q"}}\n'
+        '{"type":"assistant","message":{"role":"assistant","content":"a"}}\n',
+        encoding="utf-8",
+    )
+    codex = tmp_path / "codex.jsonl"
+    codex.write_text(
+        '{"type":"session_meta","payload":{"id":"s1","timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp/app"}}\n'
+        '{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"q"}]}}\n'
+        '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a"}]}}\n',
+        encoding="utf-8",
+    )
+    real_open = builtins.open
+    opens: list[Path] = []
+
+    def counting_open(file, *args, **kwargs):
+        opens.append(Path(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", counting_open)
+    c_chunks, _ = chunker.parse_transcript(claude)
+    x_chunks, _ = chunker.parse_codex_transcript(codex)
+    assert c_chunks[0].metadata["project"] == "app"
+    assert x_chunks[0].metadata["project"] == "app"
+    assert opens.count(claude) == 1
+    assert opens.count(codex) == 1

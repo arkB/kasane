@@ -57,6 +57,12 @@ def test_init_db_creates_tables(temp_db):
     assert "memories_ai" in triggers
     assert "memories_ad" in triggers
     assert "memories_au" in triggers
+    cursor.execute("SELECT name FROM sqlite_master WHERE type='index'")
+    indexes = {row[0] for row in cursor.fetchall()}
+    assert "idx_memories_source" in indexes
+    assert "idx_memories_project" in indexes
+    assert "idx_memories_cwd" in indexes
+    assert "idx_memories_created_at" in indexes
     conn.close()
 
 

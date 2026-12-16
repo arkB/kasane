@@ -5,6 +5,9 @@ After=default.target
 [Service]
 Type=simple
 WorkingDirectory=%h/dev/kasane
+Nice=15
+CPUQuota=180%
+IOSchedulingClass=idle
 UMask=0077
 ExecStart=%h/dev/kasane/.venv/bin/python -m kasane.main watch-all --claude-dir %h/.claude/projects --claude-limit 100 --codex-dir %h/.codex/sessions --opencode-db %h/.local/share/opencode/opencode.db --interval 30 --codex-limit 100 --opencode-limit 100
 Restart=always

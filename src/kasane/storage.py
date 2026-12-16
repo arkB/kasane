@@ -104,6 +104,14 @@ def init_db() -> None:
             );
 
             CREATE INDEX IF NOT EXISTS idx_memories_session_id ON memories(session_id);
+            CREATE INDEX IF NOT EXISTS idx_memories_source
+                ON memories(json_extract(metadata, '$.source'));
+            CREATE INDEX IF NOT EXISTS idx_memories_project
+                ON memories(json_extract(metadata, '$.project'));
+            CREATE INDEX IF NOT EXISTS idx_memories_cwd
+                ON memories(json_extract(metadata, '$.cwd'));
+            CREATE INDEX IF NOT EXISTS idx_memories_created_at
+                ON memories(created_at);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
                 chunk_text,
