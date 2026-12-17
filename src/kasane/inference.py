@@ -22,7 +22,9 @@ class IdleWorker:
         self._deadline = 0.0
         self._warming = None
 
-    def run(self, batch: list[str], *, query: bool) -> list[list[float]]:
+    def run(
+        self, batch: list[str], *, query: bool, model: str | None = None
+    ) -> list[list[float]]:
         """バッチをベクトル化する。
 
         検索クエリはモデルの読み込みを待たない。ワーカーが停止中または起動中なら
@@ -35,12 +37,12 @@ class IdleWorker:
             if self._pool is None:
                 self._start_pool()
                 if query:
-                    self._warm_in_background()
+                    self._warm_in_background(model)
                     raise RuntimeError("Embedding worker warming up")
             if query and self._warming is not None and not self._warming.done():
                 raise RuntimeError("Embedding worker warming up")
             try:
-                return self._pool.submit(_encode_batch, batch).result()
+                return self._submit(batch, model).result()
             except BrokenProcessPool:
                 self._pool.shutdown(wait=False)
                 self._pool = None
@@ -58,8 +60,14 @@ class IdleWorker:
         self._warming = None
         threading.Thread(target=self._expire, args=(self._pool,), daemon=True).start()
 
-    def _warm_in_background(self) -> None:
-        self._warming = self._pool.submit(_encode_batch, ["query: warmup"])
+    def _submit(self, batch: list[str], model: str | None):
+        # model を省略したときは子プロセスが DB の方式からモデルを選ぶ
+        if model is None:
+            return self._pool.submit(_encode_batch, batch)
+        return self._pool.submit(_encode_batch, batch, model)
+
+    def _warm_in_background(self, model: str | None = None) -> None:
+        self._warming = self._submit(["query: warmup"], model)
         # Count the idle period from when the model is ready, not from the request.
         self._warming.add_done_callback(lambda _future: self._touch())
 

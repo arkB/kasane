@@ -97,7 +97,6 @@ def test_cli_and_mcp_use_fts_without_cold_start(encoded, monkeypatch):
 
 
 def test_busy_model_does_not_block_query(monkeypatch):
-    monkeypatch.setattr(embedder, "_model", object())
     with embedder._encode_lock, pytest.raises(RuntimeError, match="busy"):
         embedder.encode("query", prefix="query")
 

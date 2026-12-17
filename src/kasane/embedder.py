@@ -10,8 +10,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-MODEL_NAME = "cl-nagoya/ruri-v3-310m"
-_model: SentenceTransformer | None = None
+# モデルと prefix は DB に記録された方式（storage.SCHEMES）に従う
+_models: dict[str, SentenceTransformer] = {}
 _encode_lock = threading.Lock()
 _worker = None
 
@@ -40,20 +40,26 @@ def configure_watcher() -> None:
     _worker = IdleWorker(idle_seconds)
 
 
-def _load_model(allow_download: bool) -> SentenceTransformer:
+def _model_name(scheme: str | None = None) -> str:
+    from . import storage
+
+    return storage.SCHEMES[scheme or storage.embedding_scheme()]["model"]
+
+
+def _load_model(name: str, allow_download: bool) -> SentenceTransformer:
     os.environ.setdefault("OMP_NUM_THREADS", "2")
     os.environ.setdefault("MKL_NUM_THREADS", "2")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     from sentence_transformers import SentenceTransformer
 
     if allow_download:
-        return SentenceTransformer(MODEL_NAME)
+        return SentenceTransformer(name)
     original_hf_offline = os.environ.get("HF_HUB_OFFLINE")
     original_transformers_offline = os.environ.get("TRANSFORMERS_OFFLINE")
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     try:
-        return SentenceTransformer(MODEL_NAME, local_files_only=True)
+        return SentenceTransformer(name, local_files_only=True)
     finally:
         if original_hf_offline is None:
             os.environ.pop("HF_HUB_OFFLINE", None)
@@ -65,12 +71,16 @@ def _load_model(allow_download: bool) -> SentenceTransformer:
             os.environ["TRANSFORMERS_OFFLINE"] = original_transformers_offline
 
 
-def get_model(allow_download: bool = False) -> SentenceTransformer:
-    global _model
-    if _model is None:
-        logger.info(f"Loading model {MODEL_NAME}...")
+def get_model(
+    allow_download: bool = False, name: str | None = None
+) -> SentenceTransformer:
+    """モデルを読み込んで返す。別のモデルに替わったら前のモデルは手放す。"""
+    name = name or _model_name()
+    if name not in _models:
+        _models.clear()
+        logger.info(f"Loading model {name}...")
         try:
-            _model = _load_model(allow_download=False)
+            _models[name] = _load_model(name, allow_download=False)
             logger.info("Loaded model from local cache")
         except Exception as e:
             if not allow_download:
@@ -78,14 +88,14 @@ def get_model(allow_download: bool = False) -> SentenceTransformer:
                     "Embedding model is not available in local cache. "
                     "Run `uv run python -m kasane.main warmup` once before offline use."
                 ) from e
-            _model = _load_model(allow_download=True)
+            _models[name] = _load_model(name, allow_download=True)
         logger.info("Model loaded")
-    return _model
+    return _models[name]
 
 
-def _encode_batch(batch: list[str]) -> list[list[float]]:
+def _encode_batch(batch: list[str], model_name: str | None = None) -> list[list[float]]:
     return (
-        get_model()
+        get_model(name=model_name)
         .encode(
             batch,
             batch_size=len(batch),
@@ -99,8 +109,17 @@ def _encode_batch(batch: list[str]) -> list[list[float]]:
 def encode(
     texts: str | list[str],
     prefix: Literal["query"] | Literal["passage"] = "passage",
+    *,
+    scheme: str | None = None,
 ) -> list[list[float]] | list[float]:
-    """テキストをベクトル化する。並行呼び出しを直列化するためロックを保持する。"""
+    """テキストをベクトル化する。並行呼び出しを直列化するためロックを保持する。
+
+    モデルと prefix は scheme（省略時は DB に記録された方式）に従う。
+    """
+    from . import storage
+
+    spec = storage.SCHEMES[scheme or storage.embedding_scheme()]
+    head, model_name = spec[prefix], spec["model"]
     single = isinstance(texts, str)
     items = [texts] if single else texts
     batch_size = max(1, int(os.environ.get("KASANE_BATCH_SIZE", "2")))
@@ -113,24 +132,24 @@ def encode(
             if len(items[index]) > 1024:
                 end = max(start + 1, index)
                 break
-        batch = [f"{prefix}: {t}" for t in items[start:end]]
+        batch = [head + t for t in items[start:end]]
         start = end
         if _worker is not None:
-            embeddings.extend(_worker.run(batch, query=prefix == "query"))
+            embeddings.extend(_worker.run(batch, query=prefix == "query", model=model_name))
             continue
         if not _encode_lock.acquire(blocking=prefix != "query"):
             raise RuntimeError("Embedding worker busy")
         try:
-            embeddings.extend(_encode_batch(batch))
+            embeddings.extend(_encode_batch(batch, model_name))
         finally:
             _encode_lock.release()
     return embeddings[0] if single else embeddings
 
 
 def warmup() -> None:
-    logger.info(f"Warming up model {MODEL_NAME}...")
-    global _model
-    _model = None
-    model = get_model(allow_download=True)
+    name = _model_name()
+    logger.info(f"Warming up model {name}...")
+    _models.clear()
+    model = get_model(allow_download=True, name=name)
     _ = model.encode("warmup", normalize_embeddings=True)
     logger.info("Warmup complete")

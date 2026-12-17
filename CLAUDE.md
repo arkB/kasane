@@ -16,7 +16,7 @@ kasane は Claude Code のセッション間で会話の記憶を永続化する
 - **言語**: Python
 - **依存パッケージ**: `sentence-transformers`, `sqlite-vec` の 2 つのみ（CLI は標準ライブラリの argparse を使用）
 - **パッケージ管理**: uv（`uv sync` で完結）
-- **埋め込みモデル**: Ruri v3-310M（日本語特化、CPU 動作可能）
+- **埋め込みモデル**: Ruri v3-130M（日本語特化、CPU 動作可能）
 - **データベース**: SQLite（FTS5 + sqlite-vec 拡張）
 
 ## アーキテクチャ
@@ -29,7 +29,7 @@ kasane は Claude Code のセッション間で会話の記憶を永続化する
   → watch-all が 30 秒ごとにポーリング
   → ファイルの更新が止まってから 120 秒（settle window）待機
   → JSONL をパースし、Q&A ペア単位のチャンクに分割（ルールベース）
-  → Ruri v3 でベクトル化（passage: prefix 付き）
+  → Ruri v3 でベクトル化（`検索文書: ` prefix 付き）
   → SQLite に保存（テキスト + ベクトル + メタデータ）
 ```
 
@@ -131,7 +131,14 @@ END;
 -- sqlite-vec ベクトルインデックス
 CREATE VIRTUAL TABLE memories_vec USING vec0(
     id INTEGER PRIMARY KEY,
-    embedding FLOAT[768]          -- Ruri v3-310M の次元数
+    embedding FLOAT[512]          -- Ruri v3-130M の次元数（旧方式の DB は 768）
+);
+
+-- 2文字の語の索引（trigram では引けない「設定」「承認」など）。トリガーではなく保存処理で同期する
+CREATE VIRTUAL TABLE memories_bigram USING fts5(
+    grams,
+    content='',
+    contentless_delete=1
 );
 ```
 
@@ -199,15 +206,19 @@ cursor.execute(
 
 ### embedder.py — ベクトル化
 
-- モデル: `cl-nagoya/ruri-v3-310m`（sentence-transformers で読み込み）
-- 日本語テキストに最適化された 310M パラメータの小型モデル
+- モデル: `cl-nagoya/ruri-v3-130m`（sentence-transformers で読み込み）
+- 日本語テキストに最適化された 130M パラメータの小型モデル（約 500MB）。28 問の測定で 310M と同等の精度だった
 - CPU で十分な速度で動作する（GPU 不要）
 - バッチ処理でチャンクをまとめてベクトル化
-- ベクトル次元: 768
+- ベクトル次元: 512
 - **prefix 仕様（必須）**:
-  - 検索クエリには `"query: "` prefix を付与する
-  - 保存するチャンクテキストには `"passage: "` prefix を付与する
+  - 検索クエリには `"検索クエリ: "` prefix を付与する
+  - 保存するチャンクテキストには `"検索文書: "` prefix を付与する
   - prefix を付けないとベクトル検索の精度が大幅に低下する
+  - Ruri v3 のモデルカードが定める方式に従う。初期の kasane は Ruri v3-310M に E5 流の
+    `"query: "` / `"passage: "` を付けていた（legacy）。
+    どの方式（モデルと prefix）で作ったベクトルかは DB の `import_state`（`embedding_scheme`）に記録し、
+    検索と保存はそれに合わせる（`storage.SCHEMES`）。旧方式の DB は `kasane reembed --apply` で作り直す
 - `normalize_embeddings=True` を指定する（コサイン類似度に必要）
 - モデルのシングルトン化:
   - watcher では推論用プロセスを共有し、既定で120秒間の待機後に解放する。設定は README を参照。
@@ -237,7 +248,7 @@ cursor.execute(
    - 3 文字単位で文字列を分割するシンプルな方式
 
 2. **ベクトル検索（sqlite-vec）**
-   - クエリに `"query: "` prefix を付けて Ruri v3 でベクトル化
+   - クエリに `"検索クエリ: "` prefix を付けて Ruri v3 でベクトル化
    - 意味的に近いチャンクを検索
    - 固有名詞には弱いがキーワード検索が補完する
 
@@ -358,7 +369,7 @@ A: Tailscale は WireGuard ベースで設定が簡単です...
 ### warmup コマンド
 
 初回セットアップ時に `warmup` を実行して Ruri v3 モデルを事前ダウンロードする。
-モデルは約 1.2GB あり、ダウンロードに数分かかる。
+モデルは約 500MB あり、ダウンロードに数分かかる。
 watch-all の settle window（120 秒）内にモデルダウンロード + ベクトル化を完了するのは不可能なため、
 **初回の `uv sync` の直後に `warmup` を実行すること**をセットアップ手順に含める。
 

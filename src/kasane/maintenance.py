@@ -253,6 +253,38 @@ def rebuild(source=None, *, apply=False) -> dict:
     return dict(counts)
 
 
+def reembed(*, apply: bool = False, batch: int = 32) -> dict:
+    """保存済みの記憶を既定の方式（モデルと prefix）でベクトル化し直す。
+
+    新しいベクトルは別の表に書き、全件そろってから差し替える。途中で止めても検索は
+    旧方式のまま動き、もう一度実行すると続きから再開する。
+    """
+    if not storage._resolve_db_path().is_file():
+        raise FileNotFoundError(storage._resolve_db_path())
+    scheme = storage.embedding_scheme()
+    target = storage.DEFAULT_SCHEME
+    with closing(storage._get_connection(vector=False)) as conn:
+        total = conn.execute("SELECT count(*) FROM memories").fetchone()[0]
+    if scheme == target:
+        return {"scheme": scheme, "memories": total, "reembedded": 0}
+    if not apply:
+        return {"scheme": scheme, "target": target, "memories": total, "eligible": total}
+    print("Backup:", backup(), flush=True)
+    storage.init_db()
+    storage.start_reembed(target)
+
+    def encode(texts):
+        return embedder.encode(texts, prefix="passage", scheme=target)
+
+    done = 0
+    while rows := storage.pending_reembed(batch):
+        vectors = encode([text for _, text in rows])
+        done += storage.store_reembed(zip([i for i, _ in rows], vectors))
+        print(f"Re-embedded {done} (total {total})", flush=True)
+    done += storage.finish_reembed(target, encode)
+    return {"scheme": target, "memories": total, "reembedded": done}
+
+
 def context(memory_id: int, before: int, after: int):
     with closing(storage._get_connection(vector=False)) as conn:
         ids = [
@@ -293,6 +325,8 @@ def run(args):
         print(json.dumps(result))
         if result.get("errors"):
             raise SystemExit(1)
+    elif command == "reembed":
+        print(json.dumps(reembed(apply=args.apply)))
     elif command == "context":
         if min(args.before, args.after) < 0:
             raise ValueError("Context counts must be non-negative")
@@ -340,6 +374,9 @@ def register(subparsers):
     rebuild_parser.add_argument(
         "--apply", action="store_true", help="Back up, then commit by session"
     )
+    add(
+        "reembed", "Preview re-embedding memories with the default model and prefixes"
+    ).add_argument("--apply", action="store_true", help="Back up, then re-embed")
     context_parser = add("context", "Read neighboring chunks")
     context_parser.add_argument("id", type=int)
     for flag in ("--before", "--after"):

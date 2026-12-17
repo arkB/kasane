@@ -16,6 +16,178 @@ DB_CONFIG = Path.home() / ".config/kasane/db-path"
 DB_PATH_ENV_VAR = "KASANE_DB_PATH"
 
 
+BIGRAM_TABLE = "memories_bigram"
+EMBEDDING_SCHEME_KEY = "embedding_scheme"
+NEXT_VEC_TABLE = "memories_vec_next"
+
+# ベクトルの作り方。DB ごとにどれで作ったかを import_state に記録し、検索と保存はそれに合わせる。
+# 初期の kasane は Ruri v3-310M に E5 流の "query: " / "passage: " を付けていた（legacy）。
+# 今は Ruri v3-130M にモデルカードどおりの prefix を付ける。28 問の測定で 310M と同等だった
+SCHEMES = {
+    "legacy": {
+        "model": "cl-nagoya/ruri-v3-310m",
+        "dim": 768,
+        "query": "query: ",
+        "passage": "passage: ",
+    },
+    "ruri-v3-130m": {
+        "model": "cl-nagoya/ruri-v3-130m",
+        "dim": 512,
+        "query": "検索クエリ: ",
+        "passage": "検索文書: ",
+    },
+}
+DEFAULT_SCHEME = "ruri-v3-130m"
+
+
+def embedding_scheme() -> str:
+    """DB のベクトルがどの方式（SCHEMES のキー）で作られたかを返す。
+
+    記録のない既存 DB は旧方式（legacy）、まだ DB がなければ既定の方式とみなす。
+    """
+    path = _resolve_db_path()
+    if not path.is_file() or not path.stat().st_size:
+        return DEFAULT_SCHEME
+    try:
+        return get_import_state(EMBEDDING_SCHEME_KEY) or "legacy"
+    except sqlite3.Error:
+        return "legacy"
+
+
+def _current_scheme(conn: sqlite3.Connection) -> str:
+    row = conn.execute(
+        "SELECT state_value FROM import_state WHERE state_key = ?",
+        (EMBEDDING_SCHEME_KEY,),
+    ).fetchone()
+    return row[0] if row else "legacy"
+
+
+def _create_vec_table(conn: sqlite3.Connection, name: str, dim: int) -> None:
+    conn.execute(
+        f"CREATE VIRTUAL TABLE IF NOT EXISTS {name} USING vec0("
+        f"id INTEGER PRIMARY KEY, embedding FLOAT[{dim}])"
+    )
+
+
+def _missing_from_next(conn: sqlite3.Connection, limit: int | None = None) -> list:
+    sql = (
+        f"SELECT id, chunk_text FROM memories WHERE id NOT IN "
+        f"(SELECT id FROM {NEXT_VEC_TABLE}) ORDER BY id"
+    )
+    if limit is not None:
+        sql += f" LIMIT {int(limit)}"
+    return conn.execute(sql).fetchall()
+
+
+def _store_next(conn: sqlite3.Connection, pairs) -> int:
+    count = 0
+    for row_id, embedding in pairs:
+        if conn.execute("SELECT 1 FROM memories WHERE id = ?", (row_id,)).fetchone():
+            conn.execute(f"DELETE FROM {NEXT_VEC_TABLE} WHERE id = ?", (row_id,))
+            conn.execute(
+                f"INSERT INTO {NEXT_VEC_TABLE} (id, embedding) VALUES (?, ?)",
+                (row_id, _embedding_to_bytes(embedding)),
+            )
+            count += 1
+    return count
+
+
+def start_reembed(scheme: str) -> None:
+    """作り直し先の表を用意する。前回の途中の表があれば続きから使う。"""
+    with closing(_get_connection()) as conn, conn:
+        _create_vec_table(conn, NEXT_VEC_TABLE, SCHEMES[scheme]["dim"])
+
+
+def pending_reembed(limit: int) -> list[tuple[int, str]]:
+    """作り直し先にまだベクトルがない記憶を、id 順に最大 limit 件返す。"""
+    with closing(_get_connection()) as conn:
+        return _missing_from_next(conn, limit)
+
+
+def store_reembed(pairs) -> int:
+    """(id, ベクトル) の組を作り直し先に書く。途中で消えた記憶は飛ばす。"""
+    with closing(_get_connection()) as conn, conn:
+        return _store_next(conn, pairs)
+
+
+def finish_reembed(scheme: str, encode) -> int:
+    """書き込みロックの中で残りを埋め、ベクトルの表を差し替えて方式を切り替える。
+
+    作り直している間に watcher が旧方式で追加した記憶もここで拾う。
+    """
+    with closing(_get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = _missing_from_next(conn)
+        if rows:
+            vectors = encode([text for _, text in rows])
+            _store_next(conn, zip([row_id for row_id, _ in rows], vectors))
+        conn.execute(
+            f"DELETE FROM {NEXT_VEC_TABLE} WHERE id NOT IN (SELECT id FROM memories)"
+        )
+        conn.execute("DROP TABLE memories_vec")
+        _create_vec_table(conn, "memories_vec", SCHEMES[scheme]["dim"])
+        conn.execute(
+            f"INSERT INTO memories_vec (id, embedding) "
+            f"SELECT id, embedding FROM {NEXT_VEC_TABLE}"
+        )
+        conn.execute(f"DROP TABLE {NEXT_VEC_TABLE}")
+        conn.execute(
+            "INSERT OR REPLACE INTO import_state VALUES (?, ?)",
+            (EMBEDDING_SCHEME_KEY, scheme),
+        )
+    return len(rows)
+
+
+def _bigrams(text: str) -> str:
+    """本文を重なりのある2文字ずつに区切り、空白でつないで返す（2文字の語の索引用）。"""
+    grams = []
+    for word in text.split():
+        grams.extend(word[i : i + 2] for i in range(len(word) - 1))
+    return " ".join(grams)
+
+
+def _has_bigrams(conn: sqlite3.Connection) -> bool:
+    """2文字の語の索引がある DB かを返す（古い DB や未移行の DB では False）。"""
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (BIGRAM_TABLE,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _index_bigrams(conn: sqlite3.Connection, rows) -> None:
+    """(id, 本文) の組を2文字の語の索引に入れる。"""
+    conn.executemany(
+        f"INSERT INTO {BIGRAM_TABLE}(rowid, grams) VALUES (?, ?)",
+        ((row_id, _bigrams(text)) for row_id, text in rows),
+    )
+
+
+def _unindex_bigrams(conn: sqlite3.Connection, ids) -> None:
+    """削除した記憶を2文字の語の索引から外す。"""
+    if _has_bigrams(conn):
+        conn.executemany(f"DELETE FROM {BIGRAM_TABLE} WHERE rowid = ?", ids)
+
+
+def _backfill_bigrams(conn: sqlite3.Connection) -> int:
+    """索引の取りこぼしを埋め、消えた記憶の分を外す。追加した件数を返す。
+
+    旧バージョンの watcher などが索引を更新せずに書き込んだ分もここで追いつく。
+    """
+    missing = conn.execute(
+        f"SELECT id, chunk_text FROM memories "
+        f"WHERE id NOT IN (SELECT rowid FROM {BIGRAM_TABLE})"
+    ).fetchall()
+    _index_bigrams(conn, missing)
+    stale = conn.execute(
+        f"SELECT rowid FROM {BIGRAM_TABLE} WHERE rowid NOT IN (SELECT id FROM memories)"
+    ).fetchall()
+    conn.executemany(f"DELETE FROM {BIGRAM_TABLE} WHERE rowid = ?", stale)
+    return len(missing)
+
+
 @dataclass
 class MemoryChunk:
     session_id: str
@@ -120,9 +292,11 @@ def init_db() -> None:
                 tokenize='trigram'
             );
 
-            CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0(
-                id INTEGER PRIMARY KEY,
-                embedding FLOAT[768]
+            -- 2文字の語の索引。trigram では引けない「設定」「承認」などを BM25 で並べる
+            CREATE VIRTUAL TABLE IF NOT EXISTS memories_bigram USING fts5(
+                grams,
+                content='',
+                contentless_delete=1
             );
         """)
         cursor.executescript("""
@@ -139,7 +313,17 @@ def init_db() -> None:
                     INSERT INTO memories_fts(rowid, chunk_text) VALUES (new.id, new.chunk_text);
                 END;
             """)
+        # ベクトルの表がまだない新しい DB は、既定の方式で作る
+        conn.execute(
+            "INSERT OR IGNORE INTO import_state SELECT ?, ? WHERE NOT EXISTS "
+            "(SELECT 1 FROM sqlite_master WHERE name = 'memories_vec')",
+            (EMBEDDING_SCHEME_KEY, DEFAULT_SCHEME),
+        )
+        _create_vec_table(conn, "memories_vec", SCHEMES[_current_scheme(conn)]["dim"])
+        added = _backfill_bigrams(conn)
         conn.commit()
+    if added:
+        logger.info(f"Indexed {added} memories for two-character search")
     logger.info(f"Database initialized at {db_path}")
 
 
@@ -190,6 +374,7 @@ def delete_session(session_id: str, *, forget: bool = False) -> None:
                 "DELETE FROM memories_vec WHERE id = ?",
                 [(memory_id,) for memory_id in memory_ids],
             )
+            _unindex_bigrams(conn, [(memory_id,) for memory_id in memory_ids])
         cursor.execute("DELETE FROM memories WHERE session_id = ?", (session_id,))
         conn.commit()
     except Exception:
@@ -231,6 +416,7 @@ def set_import_state(state_key: str, state_value: str) -> None:
 
 
 def _insert_chunks(conn, chunks, embeddings):
+    bigrams = _has_bigrams(conn)
     for chunk, embedding in zip(chunks, embeddings, strict=True):
         row = conn.execute(
             "INSERT INTO memories (session_id, chunk_text, created_at, metadata) VALUES (?, ?, ?, ?)",
@@ -245,6 +431,8 @@ def _insert_chunks(conn, chunks, embeddings):
             "INSERT INTO memories_vec (id, embedding) VALUES (?, ?)",
             (row.lastrowid, _embedding_to_bytes(embedding)),
         )
+        if bigrams:
+            _index_bigrams(conn, [(row.lastrowid, chunk.chunk_text)])
 
 
 def insert_chunks(chunks: list[MemoryChunk], embeddings: list[list[float]]) -> None:
@@ -296,6 +484,7 @@ def sync_session(chunks: list[MemoryChunk], encode, *, rebuild=False) -> bool:
                 new.append(chunk)
         # No write lock during inference. Retry on the next cycle if another
         # importer published a different version in the meantime.
+        scheme = _current_scheme(conn)
         embeddings = (
             encode([c.chunk_text for c in new], prefix="passage") if new else []
         )
@@ -306,9 +495,12 @@ def sync_session(chunks: list[MemoryChunk], encode, *, rebuild=False) -> bool:
             return False
         if conn.execute(query, (session_id,)).fetchall() != before:
             raise RuntimeError("Session changed during embedding")
+        if _current_scheme(conn) != scheme:
+            raise RuntimeError("Embedding scheme changed during embedding")
         obsolete = [(row_id,) for ids in available.values() for row_id in ids]
         conn.executemany("DELETE FROM memories_vec WHERE id = ?", obsolete)
         conn.executemany("DELETE FROM memories WHERE id = ?", obsolete)
+        _unindex_bigrams(conn, obsolete)
         conn.executemany(
             "UPDATE memories SET created_at = ?, metadata = ? WHERE id = ?", updates
         )
@@ -361,14 +553,38 @@ def fts_search(query: str, limit: int = 50, **filters) -> list[tuple[int, int]]:
     scope, params = _scope(**filters)
     candidates = []
     args = []
+    with closing(_get_connection(vector=False)) as conn:
+        use_bigrams = _has_bigrams(conn)
+    if use_bigrams:
+        # 2文字の英数字・かな・漢字は2文字の語の索引で BM25 順に引く。
+        # 1文字の語や記号を含む語は索引に載らないので下の全件走査に回す
+        pairs = [t for t in short if len(t) == 2 and t.isalnum()]
+        short = [t for t in short if t not in pairs]
+        if pairs:
+            candidates.append(
+                "SELECT rowid AS id, rank AS relevance "
+                f"FROM {BIGRAM_TABLE} WHERE {BIGRAM_TABLE} MATCH ?"
+            )
+            args.append(normalize_fts_query(" ".join(pairs)))
     if long:
         candidates.append(
             "SELECT rowid AS id, rank AS relevance FROM memories_fts WHERE memories_fts MATCH ?"
         )
         args.append(normalize_fts_query(" ".join(long)))
     if short:
+        # 短い語は trigram 索引に載らないので全件走査する。関連度は出現回数で付ける
+        # （多いほど小さい値＝上位。FTS5 の rank と同じ向き）
+        occurrences = " + ".join(
+            "(length(lower(chunk_text)) - length(replace(lower(chunk_text), lower(?), '')))"
+            " / length(?)"
+            for _ in short
+        )
         matches = " OR ".join("instr(lower(chunk_text),lower(?))" for _ in short)
-        candidates.append(f"SELECT id, 0 AS relevance FROM memories WHERE {matches}")
+        candidates.append(
+            f"SELECT id, -({occurrences}) AS relevance FROM memories WHERE {matches}"
+        )
+        for term in short:
+            args.extend((term, term))
         args.extend(short)
     coverage = " + ".join("(instr(lower(m.chunk_text),lower(?)) > 0)" for _ in terms)
     sql = f"""

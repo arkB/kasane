@@ -110,9 +110,28 @@ def test_large_chunks_run_alone_in_order(monkeypatch):
         batches.append(batch)
         return [[len(t)] for t in batch]
 
-    monkeypatch.setattr(embedder, "_encode_batch", fake)
+    monkeypatch.setattr(embedder, "_encode_batch", lambda batch, model=None: fake(batch))
+    monkeypatch.setattr("kasane.storage.embedding_scheme", lambda: "legacy")
     monkeypatch.setenv("KASANE_BATCH_SIZE", "4")
     data = ["a", "b", "x" * 1800, "c"]
     assert embedder.encode(data) == [[len(t) + 9] for t in data]
     assert [len(b) for b in batches] == [2, 1, 1]
     assert embedder.encode("abc", prefix="query") == [10]
+
+
+def test_model_and_prefix_follow_database_scheme(monkeypatch):
+    """モデルと prefix は DB に記録された方式に従う。"""
+    seen = []
+    monkeypatch.setattr(
+        embedder, "_encode_batch",
+        lambda batch, model=None: seen.extend((model, t) for t in batch) or [[0]] * len(batch),
+    )
+    monkeypatch.setattr("kasane.storage.embedding_scheme", lambda: "ruri-v3-130m")
+    embedder.encode("設定", prefix="query")
+    embedder.encode(["本文"])
+    embedder.encode("設定", prefix="query", scheme="legacy")
+    assert seen == [
+        ("cl-nagoya/ruri-v3-130m", "検索クエリ: 設定"),
+        ("cl-nagoya/ruri-v3-130m", "検索文書: 本文"),
+        ("cl-nagoya/ruri-v3-310m", "query: 設定"),
+    ]
