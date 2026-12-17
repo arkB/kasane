@@ -622,6 +622,45 @@ def vec_search(
         return rows.fetchall()
 
 
+def recent_sessions(
+    project: str, *, limit: int = 2, exclude: set[str] = frozenset()
+) -> list[dict]:
+    """同じプロジェクトの直近のセッションを新しい順に返す。各セッションの本文は話した順。"""
+    scope, params = _scope(project=project)
+    out = []
+    with closing(_get_connection(vector=False)) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT m.session_id, max(julianday(m.created_at)) AS last
+            FROM memories m WHERE {scope}
+            GROUP BY m.session_id ORDER BY last DESC LIMIT ?
+            """,
+            (*params, limit + len(exclude)),
+        ).fetchall()
+        for session_id, _ in rows:
+            if session_id in exclude:
+                continue
+            chunks = conn.execute(
+                """
+                SELECT chunk_text, created_at, metadata FROM memories WHERE session_id = ?
+                ORDER BY json_extract(metadata, '$.chunk_index'), id
+                """,
+                (session_id,),
+            ).fetchall()
+            meta = json.loads(chunks[-1][2] or "{}")
+            out.append(
+                {
+                    "session_id": session_id,
+                    "last": max(c[1] for c in chunks),
+                    "source": meta.get("source"),
+                    "texts": [c[0] for c in chunks],
+                }
+            )
+            if len(out) >= limit:
+                break
+    return out
+
+
 def pinned_sessions() -> set[str]:
     with closing(_get_connection(vector=False)) as conn:
         return {

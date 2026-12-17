@@ -75,8 +75,15 @@ def _handle_connection(conn: socket.socket) -> None:
                 raise ValueError("Invalid search filters")
             if not 1 <= top_k <= 100 or set(filters) - {"source", "since", "project"}:
                 raise ValueError("Invalid search options")
+            vector_query = request.get("vector_query")
+            if vector_query is not None and not isinstance(vector_query, str):
+                raise ValueError("Invalid vector query")
             results = search.hybrid_search(
-                query, top_k=top_k, use_vector=use_vector, **filters
+                query,
+                top_k=top_k,
+                use_vector=use_vector,
+                vector_query=vector_query,
+                **filters,
             )
             result_dicts = [
                 {
@@ -166,6 +173,7 @@ def request_search(
     use_vector: bool = True,
     timeout: float | None = None,
     filters: dict | None = None,
+    vector_query: str | None = None,
 ) -> list[dict] | None:
     """ウォームサーチサーバーに検索を委譲する。
 
@@ -190,6 +198,7 @@ def request_search(
                     "top_k": top_k,
                     "use_vector": use_vector,
                     "filters": filters or {},
+                    "vector_query": vector_query,
                 }
             )
             sock.sendall(request.encode("utf-8") + b"\n")

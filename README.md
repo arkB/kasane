@@ -151,7 +151,14 @@ kasane context 123 --before 2 --after 3
 - `--source` は `claude`、`codex`、`opencode`、`agy` のいずれか。`--since` はセッションの作成日時を基準にする。
 - 空白区切りの複数語はどれかに一致したものから、一致語の多い候補を優先する。1〜2文字の語は本文も走査する。本文が完全に同じ候補は1件だけ表示する。
 - MCP は `uv run python -m kasane.mcp_server` で起動する。標準入出力で1行ごとにJSON-RPCを送受信する。`search_memories`（`project`、`source`、`since` 対応）・`get_memory_context`（前後チャンク取得）・`memory_stats` を提供する。
-- Claude Code の `UserPromptSubmit` hook に `kasane hook-context` を登録すると、プロンプト送信時に軽量 FTS 検索で関連記憶を自動注入できる（`kasane setup` で設定 JSON を出力）。
+- Claude Code の hook に `kasane hook-context` を登録すると、関連する記憶を自動で差し込める。`kasane install-hooks` が `~/.claude/settings.json` に登録する（既存の hooks は残し、元のファイルの写しを作る。`--dry-run` で書き込まずに確認）。
+
+### 自動注入（hook）
+
+- **会話を始めたとき**（`SessionStart` の startup / clear）: 同じ作業ディレクトリの直近2セッションについて、日付と最初・最後の依頼を差し込む。あわせて watcher にモデルの読み込みを始めさせる。
+- **プロンプトを送ったとき**（`UserPromptSubmit`）: 関連する記憶を最大3件差し込む。全文検索にはプロンプトから抜き出した語（ひらがなと記号で区切った、2文字以上の漢字・カタカナ・英数字）を、ベクトル検索にはプロンプト全体を使う。ベクトル検索は watcher がモデルを読み込んでいるときだけ使い、そうでなければ全文検索だけで返す。
+- いま話している会話自身は差し込まない。一番よく合う記憶をその会話ですでに差し込んでいれば、同じ話題の続きとみなして何も足さない。差し込んだ記憶の番号は `~/.cache/kasane/hook/` に会話ごとに残し、7日たったら消す。
+- 点数が `--min-score`（既定 0.025）に届かない記憶は差し込まない。全体で `--max-chars`（既定 2500 文字）に収め、1件あたりの長さは均等に割り当てる。`--no-vector` で全文検索だけにする。
 
 ### セッションの管理
 

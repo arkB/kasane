@@ -20,14 +20,24 @@ def time_decay(days_old: float, half_life: float = TIME_DECAY_HALF_LIFE) -> floa
 
 
 def hybrid_search(
-    query: str, top_k: int = 5, use_vector: bool = True, **filters
+    query: str,
+    top_k: int = 5,
+    use_vector: bool = True,
+    *,
+    vector_query: str | None = None,
+    **filters,
 ) -> list[MemoryResult]:
+    """全文検索とベクトル検索を RRF で統合する。
+
+    vector_query を渡すと、ベクトル検索だけその文で行う（全文検索にはキーワード、
+    ベクトル検索には元の文章を使いたい hook 向け）。
+    """
     limit = max(50, top_k * 3)
     fts_results = fts_search(query, limit=limit, **filters)
     vec_results: list[tuple[int, float]] = []
     if use_vector:
         try:
-            query_embedding = encode(query, prefix="query")
+            query_embedding = encode(vector_query or query, prefix="query")
             if isinstance(query_embedding[0], list):
                 query_embedding = query_embedding[0]
             vec_results = vec_search(query_embedding, limit=limit, **filters)
@@ -82,7 +92,13 @@ def parse_since(value: str) -> str:
 
 
 def lookup(
-    query: str, top_k: int = 5, *, use_vector: bool = False, **filters
+    query: str,
+    top_k: int = 5,
+    *,
+    use_vector: bool = False,
+    vector_query: str | None = None,
+    timeout: float | None = None,
+    **filters,
 ) -> list[MemoryResult]:
     """Keep CLI and MCP requests independent of model startup and ingestion."""
     if not 1 <= top_k <= 100 or not query.strip():
@@ -91,7 +107,9 @@ def lookup(
     if "since" in filters:
         filters["since"] = parse_since(filters["since"])
     if use_vector:
-        rows = search_server.request_search(query, top_k=top_k, filters=filters)
+        rows = search_server.request_search(
+            query, top_k=top_k, filters=filters, vector_query=vector_query, timeout=timeout
+        )
         if rows is not None:
             try:
                 return [

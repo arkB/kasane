@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from . import embedder, storage
@@ -17,6 +18,7 @@ from . import embedder, storage
 logger = logging.getLogger(__name__)
 
 SYSTEMD_USER_DIR = Path.home() / ".config" / "systemd" / "user"
+CLAUDE_SETTINGS = Path.home() / ".claude" / "settings.json"
 
 
 def _detect_workdir() -> Path:
@@ -130,24 +132,77 @@ def render_mcp_config(python_bin: Path) -> str:
     return json.dumps(config, indent=2, ensure_ascii=False)
 
 
+HOOK_EVENTS = {
+    # 会話を始めたとき（startup / clear）だけ直近のセッションを差し込む
+    "SessionStart": "startup|clear",
+    "UserPromptSubmit": None,
+}
+
+
+def claude_hooks(python_bin: Path) -> dict:
+    """Claude Code の settings.json に入れる kasane の hooks を返す。"""
+    command = f"{_detect_kasane_exec(python_bin, shell=True)} hook-context"
+    hooks = {}
+    for event, matcher in HOOK_EVENTS.items():
+        entry: dict = {"hooks": [{"type": "command", "command": command, "timeout": 5}]}
+        if matcher:
+            entry = {"matcher": matcher, **entry}
+        hooks[event] = [entry]
+    return hooks
+
+
 def render_claude_hook_config(python_bin: Path) -> str:
-    kasane_exec = _detect_kasane_exec(python_bin, shell=True)
-    config = {
-        "hooks": {
-            "UserPromptSubmit": [
-                {
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": f"{kasane_exec} hook-context",
-                            "timeout": 5,
-                        }
-                    ]
-                }
-            ]
-        }
-    }
-    return json.dumps(config, indent=2, ensure_ascii=False)
+    return json.dumps({"hooks": claude_hooks(python_bin)}, indent=2, ensure_ascii=False)
+
+
+def _is_kasane_entry(entry: object) -> bool:
+    return isinstance(entry, dict) and any(
+        isinstance(h, dict) and " hook-context" in str(h.get("command", ""))
+        for h in entry.get("hooks") or []
+    )
+
+
+def merge_claude_hooks(settings: dict, hooks: dict) -> dict:
+    """既存の設定に kasane の hooks を入れる。前に入れた kasane の分は置き換え、ほかは残す。"""
+    merged = dict(settings)
+    current = dict(merged.get("hooks") or {})
+    for event, entries in hooks.items():
+        kept = [e for e in current.get(event) or [] if not _is_kasane_entry(e)]
+        current[event] = kept + entries
+    merged["hooks"] = current
+    return merged
+
+
+def install_claude_hooks(settings_path: Path, python_bin: Path) -> Path | None:
+    """settings.json に kasane の hooks を書き込む。元のファイルがあれば写しを残し、そのパスを返す。"""
+    settings = {}
+    backup = None
+    if settings_path.is_file():
+        settings = json.loads(settings_path.read_text() or "{}")
+        if not isinstance(settings, dict):
+            raise ValueError(f"{settings_path} is not a JSON object")
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = settings_path.with_name(f"{settings_path.name}.bak-kasane-{stamp}")
+        shutil.copy2(settings_path, backup)
+    merged = merge_claude_hooks(settings, claude_hooks(python_bin))
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = settings_path.with_name(settings_path.name + ".tmp")
+    tmp.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(settings_path)
+    return backup
+
+
+def run_install_hooks(args: argparse.Namespace) -> None:
+    python_bin = Path(os.path.abspath(sys.executable))
+    path = Path(args.settings).expanduser()
+    if args.dry_run:
+        current = json.loads(path.read_text() or "{}") if path.is_file() else {}
+        print(json.dumps(merge_claude_hooks(current, claude_hooks(python_bin)), indent=2, ensure_ascii=False))
+        return
+    backup = install_claude_hooks(path, python_bin)
+    print(f"Installed kasane hooks into {path}")
+    if backup:
+        print(f"Backup: {backup}")
 
 
 def render_instruction_snippet() -> str:
@@ -265,7 +320,10 @@ def run_setup(args: argparse.Namespace) -> None:
 
     print("\n--- MCP server config (paste into your agent's MCP settings) ---")
     print(render_mcp_config(python_bin))
-    print("\n--- Optional: Claude Code UserPromptSubmit auto-injection hook ---")
+    print(
+        "\n--- Optional: Claude Code auto-injection hooks "
+        "(or run `kasane install-hooks`) ---"
+    )
     print(render_claude_hook_config(python_bin))
     print("\n--- Recommended rule snippet (CLAUDE.md / AGENTS.md / rules) ---")
     print(render_instruction_snippet())
@@ -324,3 +382,17 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     )
     parser.add_argument("--agy-dir", default=str(main_mod.DEFAULT_AGY_BRAIN_DIR))
     parser.set_defaults(func=run_setup)
+
+    hooks_parser = subparsers.add_parser(
+        "install-hooks",
+        help="Add kasane's auto-injection hooks to Claude Code settings.json",
+    )
+    hooks_parser.add_argument(
+        "--settings",
+        default=str(CLAUDE_SETTINGS),
+        help=f"Claude Code settings file (default: {CLAUDE_SETTINGS})",
+    )
+    hooks_parser.add_argument(
+        "--dry-run", action="store_true", help="Print the merged settings without writing"
+    )
+    hooks_parser.set_defaults(func=run_install_hooks)

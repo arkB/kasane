@@ -91,7 +91,7 @@ def test_server_roundtrip(
     monkeypatch.setattr(
         search_module,
         "hybrid_search",
-        lambda query, top_k=5, use_vector=True: [memory],
+        lambda query, top_k=5, use_vector=True, **kw: [memory],
     )
 
     search_server.start_search_server()
@@ -118,7 +118,7 @@ def test_server_returns_none_on_empty_results(
     monkeypatch.setattr(
         search_module,
         "hybrid_search",
-        lambda query, top_k=5, use_vector=True: [],
+        lambda query, top_k=5, use_vector=True, **kw: [],
     )
 
     search_server.start_search_server()
@@ -158,7 +158,7 @@ def test_stalled_client_does_not_block_other_requests(
     monkeypatch.setattr(
         search_module,
         "hybrid_search",
-        lambda query, top_k=5, use_vector=True: [memory],
+        lambda query, top_k=5, use_vector=True, **kw: [memory],
     )
 
     search_server.start_search_server()
@@ -173,3 +173,20 @@ def test_stalled_client_does_not_block_other_requests(
         assert results[0]["id"] == 7
     finally:
         stalled.close()
+
+
+def test_server_passes_vector_query(tmp_socket, monkeypatch):
+    """vector_query はサーバーの hybrid_search まで届く。"""
+    from kasane import search as search_module
+
+    seen = {}
+
+    def fake(query, top_k=5, use_vector=True, **kw):
+        seen.update(kw, query=query)
+        return []
+
+    monkeypatch.setattr(search_module, "hybrid_search", fake)
+    search_server.start_search_server()
+    time.sleep(0.05)
+    assert search_server.request_search("語", vector_query="文全体") == []
+    assert seen["query"] == "語" and seen["vector_query"] == "文全体"

@@ -145,3 +145,31 @@ def test_setup_quotes_paths_with_spaces(tmp_path):
     hook_cfg = json.loads(setup_cmd.render_claude_hook_config(python_bin))
     cmd = hook_cfg["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
     assert f"'{kasane_bin}' hook-context" == cmd
+
+
+def test_install_hooks_merges_and_is_idempotent(tmp_path):
+    """既存の hooks を残して kasane の hooks を足す。2 回入れても重複しない。"""
+    import json
+
+    from kasane import setup_cmd
+
+    path = tmp_path / "settings.json"
+    other = {"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]}
+    path.write_text(json.dumps({"model": "x", "hooks": {"PreToolUse": [other]}}))
+    python_bin = tmp_path / "bin" / "python"
+    assert setup_cmd.install_claude_hooks(path, python_bin).is_file()
+    setup_cmd.install_claude_hooks(path, python_bin)
+    data = json.loads(path.read_text())
+    assert data["model"] == "x"
+    assert data["hooks"]["PreToolUse"] == [other]
+    assert len(data["hooks"]["UserPromptSubmit"]) == 1
+    assert data["hooks"]["SessionStart"][0]["matcher"] == "startup|clear"
+    assert data["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].endswith(" hook-context")
+
+
+def test_install_hooks_creates_missing_settings(tmp_path):
+    from kasane import setup_cmd
+
+    path = tmp_path / "new" / "settings.json"
+    assert setup_cmd.install_claude_hooks(path, tmp_path / "python") is None
+    assert "UserPromptSubmit" in path.read_text()

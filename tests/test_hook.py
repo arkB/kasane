@@ -99,3 +99,70 @@ def test_hook_context_handles_long_prompt_over_64_terms(tmp_path, monkeypatch):
     long_prompt = "Tailscale 設定手順 " + " ".join(f"word{i}" for i in range(100))
     context = hook.build_context(long_prompt, min_score=0.01)
     assert "Tailscale 設定手順の確認" in context
+
+
+def _run_hook(monkeypatch, capsys, payload, *args):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload, ensure_ascii=False)))
+    monkeypatch.setattr(sys, "argv", ["kasane", "hook-context", *args])
+    main.main()
+    out = capsys.readouterr().out
+    return json.loads(out)["hookSpecificOutput"] if out else None
+
+
+def test_keywords_split_japanese_without_morphology():
+    """ひらがなと句読点で区切り、2 文字以上の語だけを残す。"""
+    assert hook.keywords("家のNASのディスク検査を再開した件") == ["nas", "ディスク検査", "再開"]
+    assert hook.keywords("wrangler-account.json の扱いを確認して") == ["wrangler-account.json"]
+    assert hook.keywords("C# の型") == ["c#"]
+
+
+def test_natural_japanese_prompt_finds_memories(tmp_path, monkeypatch):
+    """空白のない日本語の文でも、抜き出した語で記憶が見つかる。"""
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "memory.db")
+    storage.init_db()
+    _insert("s1", "Q: TrueNAS のディスク検査\nA: スクラブを再開した")
+    assert "スクラブを再開した" in hook.build_context("家のNASのディスク検査を再開した件")
+
+
+def test_hook_skips_current_session_and_already_injected(tmp_path, monkeypatch, capsys):
+    """いま話している会話は差し込まず、同じ会話で一度差し込んだ記憶は繰り返さない。"""
+    from kasane.chunker import _generate_session_id
+
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "memory.db")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    storage.init_db()
+    current = _generate_session_id("abc.jsonl")
+    _insert(current, "Q: Tailscale 設定手順\nA: いまの会話")
+    _insert("old", "Q: Tailscale 設定手順\nA: 前の会話")
+    payload = {
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "abc",
+        "transcript_path": "/x/abc.jsonl",
+        "prompt": "Tailscale 設定手順",
+    }
+    first = _run_hook(monkeypatch, capsys, payload)["additionalContext"]
+    assert "前の会話" in first and "いまの会話" not in first
+    assert _run_hook(monkeypatch, capsys, payload) is None
+    assert _run_hook(monkeypatch, capsys, dict(payload, session_id="other")) is not None
+
+
+def test_session_start_lists_recent_sessions_in_project(tmp_path, monkeypatch, capsys):
+    """会話を始めたときは、同じプロジェクトの直近のセッションの最初と最後の依頼を出す。"""
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "memory.db")
+    storage.init_db()
+    for i, q in enumerate(["<environment_context>", "索引を作って", "テストも足して"]):
+        chunk = storage.MemoryChunk(
+            "s1", f"Q: {q}\nA: はい", datetime(2026, 12, 1, 10, i, tzinfo=timezone.utc),
+            {"source": "claude", "project": "kasane", "cwd": "/tmp/kasane", "chunk_index": i},
+        )
+        storage.insert_chunks([chunk], [[0.1] * 768])
+    _insert("s2", "Q: 別プロジェクト\nA: x", project="other")
+    _insert("s3", "Q: The following is the Codex agent history whose request\nA: ok")
+    payload = {"hook_event_name": "SessionStart", "source": "startup", "cwd": "/tmp/kasane"}
+    out = _run_hook(monkeypatch, capsys, payload)
+    assert out["hookEventName"] == "SessionStart"
+    text = out["additionalContext"]
+    assert "2026-12-01" in text and "最初: 索引を作って" in text and "最後: テストも足して" in text
+    assert "別プロジェクト" not in text and "environment_context" not in text
+    assert "Codex agent history" not in text
+    assert _run_hook(monkeypatch, capsys, dict(payload, source="resume")) is None
