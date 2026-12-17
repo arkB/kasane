@@ -102,10 +102,16 @@ def _save_injected(path: Path | None, ids: set[int]) -> None:
             pass
 
 
+# <task-notification> のように、エージェントが自動で送る通知はタグで始まる。人の依頼ではない
+_SYSTEM_PROMPT = re.compile(r"\s*<[a-z][a-z0-9_-]*>")
+
+
 def _should_skip_prompt(prompt: str) -> bool:
     if len(prompt) < MIN_PROMPT_CHARS:
         return True
     if prompt.startswith("/"):
+        return True
+    if _SYSTEM_PROMPT.match(prompt):
         return True
     return False
 

@@ -44,6 +44,7 @@ def test_hook_context_skips_short_and_slash_prompts(tmp_path, monkeypatch):
     assert hook.build_context("はい") == ""
     assert hook.build_context("OK") == ""
     assert hook.build_context("/help") == ""
+    assert hook.build_context("<task-notification>\n<status>completed</status> はい OK") == ""
 
 
 def test_hook_context_respects_min_score_and_max_chars(tmp_path, monkeypatch):
