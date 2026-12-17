@@ -61,6 +61,37 @@ def parse_transcript(file_path: str | Path) -> tuple[list[MemoryChunk], datetime
     return chunks, created_at
 
 
+def is_codex_review_meta(payload: object) -> bool:
+    """Codex が操作の承認を判定するために内部で起こした会話（guardian）なら True。
+
+    人とのやりとりではなく、本来の会話の履歴を丸ごと貼った判定用のプロンプトなので取り込まない。
+    """
+    if not isinstance(payload, dict):
+        return False
+    source = payload.get("source")
+    subagent = source.get("subagent") if isinstance(source, dict) else None
+    return payload.get("thread_source") == "guardian_review" or (
+        isinstance(subagent, dict) and subagent.get("other") == "guardian"
+    )
+
+
+def is_codex_review_session(file_path: str | Path) -> bool:
+    """Codex の transcript が承認判定の会話かを先頭の session_meta で判定する。"""
+    with open(file_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                return False
+            if isinstance(obj, dict) and obj.get("type") == "session_meta":
+                return is_codex_review_meta(obj.get("payload"))
+            return False
+    return False
+
+
 def parse_codex_transcript(file_path: str | Path) -> tuple[list[MemoryChunk], datetime]:
     file_path = Path(file_path)
     transcript_mtime = os.path.getmtime(file_path)
@@ -84,6 +115,9 @@ def parse_codex_transcript(file_path: str | Path) -> tuple[list[MemoryChunk], da
             if not saw_session_meta and obj.get("type") == "session_meta":
                 saw_session_meta = True
                 payload = obj.get("payload", {})
+                if is_codex_review_meta(payload):
+                    logger.info(f"Skipping Codex approval review session {file_path}")
+                    return [], _extract_created_at(file_path)
                 if isinstance(payload, dict):
                     sid = payload.get("id")
                     timestamp = payload.get("timestamp")

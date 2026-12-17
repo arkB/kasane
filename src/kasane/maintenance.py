@@ -234,6 +234,12 @@ def rebuild(source=None, *, apply=False) -> dict:
             counts["preserved"] += 1
             continue
         try:
+            if kind == "codex" and chunker.is_codex_review_session(path):
+                # 承認判定の会話は取り込み対象外になった。以前の版で入った分を消す
+                if apply:
+                    storage.delete_session(sid)
+                counts["excluded"] += 1
+                continue
             chunks = _read_history(kind, path, sid)
             if not chunks or any(c.session_id != sid for c in chunks):
                 counts["preserved"] += 1

@@ -407,3 +407,24 @@ def test_mcp_get_memory_context_returns_neighbors_and_validates(db):
     assert "[3] third chunk" in ctx_text
     assert "[2] second chunk" in responses[2]["result"]["content"][0]["text"]
     assert responses[3]["error"]["code"] == -32602
+
+
+def test_rebuild_removes_codex_approval_review_sessions(db, tmp_path, monkeypatch):
+    """以前の版で取り込んだ承認判定の会話は rebuild で消える。プレビューでは消さない。"""
+    path = tmp_path / "review.jsonl"
+    path.write_text(json.dumps({
+        "type": "session_meta",
+        "payload": {"id": "r1", "timestamp": "2026-09-23", "thread_source": "guardian_review"},
+    }) + "\n")
+    row = storage.MemoryChunk(
+        "r1", "Q: The following is the Codex agent history\nA: allow", datetime.now(),
+        {"source": "codex", "transcript_path": str(path), "transcript_mtime": 10},
+    )
+    storage.insert_chunks([row], [[0.2] * 768])
+    insert("keep", "Q: 普通の会話\nA: はい")
+    monkeypatch.setattr(maintenance, "backup", lambda: "skipped")
+    assert maintenance.rebuild()["excluded"] == 1
+    assert storage.get_session_import_info("r1") is not None
+    assert maintenance.rebuild(apply=True)["excluded"] == 1
+    assert storage.get_session_import_info("r1") is None
+    assert storage.get_session_import_info("keep") is not None

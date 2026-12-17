@@ -460,3 +460,23 @@ def test_extract_agy_user_text_preserves_literal_closing_tag():
         chunker._extract_agy_user_text(raw)
         == "説明用に </USER_REQUEST> タグを含む質問です。"
     )
+
+
+def test_codex_approval_review_sessions_are_not_imported(tmp_path):
+    """Codex が承認判定のために起こした会話（guardian）は記憶にしない。"""
+    review = tmp_path / "review.jsonl"
+    review.write_text(
+        '{"type":"session_meta","payload":{"id":"r1","timestamp":"2026-09-23T13:20:58Z",'
+        '"source":{"subagent":{"other":"guardian"}},"thread_source":"guardian_review"}}\n'
+        '{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"The following is the Codex agent history"}]}}\n'
+        '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"allow"}]}}\n',
+        encoding="utf-8",
+    )
+    normal = tmp_path / "normal.jsonl"
+    normal.write_text(
+        '{"type":"session_meta","payload":{"id":"n1","timestamp":"2026-09-23T13:20:58Z","source":"cli","thread_source":"user"}}\n',
+        encoding="utf-8",
+    )
+    assert chunker.parse_codex_transcript(review)[0] == []
+    assert chunker.is_codex_review_session(review)
+    assert not chunker.is_codex_review_session(normal)

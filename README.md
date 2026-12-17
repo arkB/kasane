@@ -4,15 +4,23 @@ Claude Code / Codex / OpenCode / agy のセッション間で会話の記憶を�
 
 ## Quick Start
 
+Linux（WSL を含む）で動く。[uv](https://docs.astral.sh/uv/) が必要。常駐には systemd のユーザーユニットを使う。
+
 ```bash
+git clone https://github.com/arkB/kasane.git
+cd kasane
+
 # 依存パッケージをインストール
 uv sync
 
 # 初回セットアップ（モデルDL・DB初期化・systemd 常駐化・MCP 設定出力を一括実行）
 uv run kasane setup
 
-# 既存履歴もまとめて取り込む場合
+# 既存履歴もまとめて取り込む場合（履歴が多いと時間がかかる）
 uv run kasane setup --import-history
+
+# Claude Code に記憶を自動で渡す hook を登録する（~/.claude/settings.json の写しを取ってから書き換える）
+uv run kasane install-hooks
 
 # 保存済みメモリの状態を確認
 uv run kasane stats
@@ -92,6 +100,7 @@ uv run kasane watch-all --interval 30
 
 - 既存の履歴は `import-codex` で一括取り込みする
 - 常用時の自動保存は統合 watcher `watch-all` で行う
+- Codex が操作の承認を判定するために内部で起こす会話（`thread_source: guardian_review`）は取り込まない。元の会話の履歴を丸ごと貼った判定用のやりとりで、元の会話と中身が重なるため。以前の版で取り込んだ分は `kasane rebuild --apply` で消える
 - 親 workspace の `AGENTS.md` に「継続タスクでは開始時に `kasane` を参照する」ルールを書くのがおすすめ
 
 ```bash
@@ -184,7 +193,7 @@ kasane rebuild --source codex --apply
 `doctor` はSQLite、全文インデックス、ベクトルIDの対応を検査する。`parser_v2_sessions` は新しいパーサーで保存されたセッション数。
 `--coverage` は更新時刻が一致するCodex履歴の最終回答を保存済みの回答本文と照合し、未確認の件数を出す。欠落を検出すると終了コード1を返す。
 
-`rebuild` は既存DBが記録している履歴の読み直しを試す。既定はプレビュー。
+`rebuild` は既存DBが記録している履歴の読み直しを試す。既定はプレビュー。Codex の承認判定の会話は読み直さずに消す（プレビューでは `excluded` に件数だけ出す）。
 `--apply` では先にバックアップを作り、更新時刻が同じ履歴も解析する。本文が一致するベクトルは再利用し、新規分の計算が終わったセッションから反映する。
 元ファイルがない、会話を抽出できない、IDが一致しない場合は既存データを保持する。未登録の過去履歴には `import-*` を使う。
 再構築はCPUとメモリを使う。途中で停止した場合は同じコマンドを再実行できる。
