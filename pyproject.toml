@@ -6,6 +6,8 @@ requires-python = ">=3.11"
 dependencies = [
     "sentence-transformers>=3.0.0",
     "sqlite-vec>=0.1.0",
+    # sentence-transformers の依存。CPU 版を取るために明示する（下の tool.uv.sources）
+    "torch",
 ]
 
 [project.scripts]
@@ -25,3 +27,13 @@ packages = ["src/kasane"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Linux / Windows では CUDA 同梱版ではなく CPU 版の torch を使う（約 3.5GB 小さい）
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
