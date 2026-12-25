@@ -8,3 +8,4 @@ __pycache__/
 /data/*.sock
 /data/backups/
 /data/*.bak
+/data/hook.log*

@@ -136,10 +136,9 @@ CREATE VIRTUAL TABLE memories_vec USING vec0(
 );
 
 -- 2文字の語の索引（trigram では引けない「設定」「承認」など）。トリガーではなく保存処理で同期する
+-- contentless_delete は SQLite 3.43 以上が必要なので使わない（Debian 12 は 3.40）
 CREATE VIRTUAL TABLE memories_bigram USING fts5(
-    grams,
-    content='',
-    contentless_delete=1
+    grams
 );
 ```
 

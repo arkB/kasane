@@ -293,10 +293,9 @@ def init_db() -> None:
             );
 
             -- 2文字の語の索引。trigram では引けない「設定」「承認」などを BM25 で並べる
+            -- contentless_delete は SQLite 3.43 以上が必要なので使わない（Debian 12 は 3.40）
             CREATE VIRTUAL TABLE IF NOT EXISTS memories_bigram USING fts5(
-                grams,
-                content='',
-                contentless_delete=1
+                grams
             );
         """)
         cursor.executescript("""

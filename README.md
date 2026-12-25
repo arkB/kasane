@@ -96,6 +96,9 @@ uv run kasane import-claude
 uv run kasane watch-all --interval 30
 ```
 
+watcher を常駐させない場合は、`~/.claude/settings.json` の `Stop` hook に `bash /path/to/kasane/scripts/claude_stop_hook.sh` を登録しても保存できる。
+スクリプトは保存を切り離したプロセスに任せてすぐ戻り、結果と失敗を `data/hook.log` に残す。`jq`、`flock`、`setsid` を使う。
+
 #### Codex
 
 - 既存の履歴は `import-codex` で一括取り込みする
